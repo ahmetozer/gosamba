@@ -29,6 +29,10 @@ func TestMain(m *testing.M) {
 		runAllThreadsHelper()
 		return // unreachable: runAllThreadsHelper calls os.Exit
 	}
+	if dir := os.Getenv(testWorkerShare); dir != "" && IsWorker() {
+		runTestWorker(dir)
+		return // unreachable: runTestWorker calls os.Exit
+	}
 	os.Exit(m.Run())
 }
 

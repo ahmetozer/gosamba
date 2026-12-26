@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/ahmetozer/gosamba/internal/config"
 )
@@ -23,6 +24,16 @@ const workerEnvKey = "GOSAMBA_WORKER"
 // workerConnFD is the fixed file-descriptor number the accepted connection
 // lands on inside the worker child. exec.Cmd.ExtraFiles[0] maps to fd 3.
 const workerConnFD = 3
+
+// workerLoginFD is the write end of a pipe on which the worker reports that its
+// client has logged in, by writing one byte. The parent decides which
+// connections make room for new ones, and must not pick this one any more.
+const workerLoginFD = 4
+
+// workerEvictTimeout bounds how long the accept loop waits for a worker it has
+// killed to be gone. The kill takes a moment; waiting for it is what lets the
+// new connection have the old one's slot in workerSlots.
+const workerEvictTimeout = time.Second
 
 // maxConcurrentWorkers bounds how many worker processes may be alive at once.
 //
@@ -189,7 +200,10 @@ func ShouldUsePrivdropWorker(explicit bool, euid int, users []config.UserConfig)
 // It returns errWorkerLimit without spawning anything when maxConcurrentWorkers
 // workers are already alive; the slot is held for the child's whole lifetime and
 // returned by the reaper goroutine below.
-func reExecWorker(conn net.Conn, log *slog.Logger) error {
+//
+// place is the connection's place in the listener's admission. Once a worker is
+// running it belongs to the reaper goroutine, and evicting it kills the worker.
+func reExecWorker(conn net.Conn, log *slog.Logger, place *admitted) error {
 	if !workerSlots.acquire() {
 		return errWorkerLimit
 	}
@@ -219,14 +233,21 @@ func reExecWorker(conn net.Conn, log *slog.Logger) error {
 		exe = "/proc/self/exe"
 	}
 
+	loginR, loginW, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("login pipe: %w", err)
+	}
+	defer loginW.Close()
+
 	cmd := exec.Command(exe, os.Args[1:]...)
 	cmd.Env = append(os.Environ(), workerEnvKey+"=1")
 	cmd.Stdin = nil
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.ExtraFiles = []*os.File{f} // lands as fd 3 in the child
+	cmd.ExtraFiles = []*os.File{f, loginW} // workerConnFD and workerLoginFD in the child
 
 	if err := cmd.Start(); err != nil {
+		loginR.Close()
 		return fmt.Errorf("start worker: %w", err)
 	}
 	spawned = true
@@ -234,8 +255,26 @@ func reExecWorker(conn net.Conn, log *slog.Logger) error {
 	// not block on the worker — each worker owns its connection independently.
 	// Reaping is also what frees the concurrency slot, so the bound tracks live
 	// worker processes rather than accepted connections.
+	reaped := make(chan struct{})
+	if place != nil {
+		place.evict = func() {
+			_ = cmd.Process.Kill()
+			select {
+			case <-reaped:
+			case <-time.After(workerEvictTimeout):
+			}
+		}
+	}
 	go func() {
+		defer close(reaped)
+		defer place.release()
 		defer workerSlots.release()
+		// One byte means a login; the end of the pipe means the worker ended
+		// without one.
+		if n, _ := loginR.Read(make([]byte, 1)); n == 1 {
+			place.login()
+		}
+		loginR.Close()
 		if werr := cmd.Wait(); werr != nil {
 			log.Warn("worker exited", "pid", cmd.Process.Pid, "err", werr)
 		}
@@ -369,7 +408,7 @@ func RunWorker(ctx context.Context, log *slog.Logger, maxFrame uint32, opts Conn
 	// cannot re-drop within a process). Same-uid re-auth is allowed.
 	var dropped bool
 	var droppedUID = -1
-	opts.OnAuthenticated = func(sess *Session) error {
+	dropOnce := func(sess *Session) error {
 		uid, gid := sess.User.SystemUID, sess.User.SystemGID
 		if dropped {
 			if uid == droppedUID {
@@ -396,6 +435,18 @@ func RunWorker(ctx context.Context, log *slog.Logger, maxFrame uint32, opts Conn
 		log.Info("privileges dropped", "smb_user", sess.User.Name, "uid", uid, "gid", gid, "groups", plan.Groups)
 		dropped = true
 		droppedUID = uid
+		return nil
+	}
+	loginPipe := os.NewFile(uintptr(workerLoginFD), "gosamba-login")
+	opts.OnAuthenticated = func(sess *Session) error {
+		if err := dropOnce(sess); err != nil {
+			return err
+		}
+		if loginPipe != nil {
+			_, _ = loginPipe.Write([]byte{1})
+			_ = loginPipe.Close()
+			loginPipe = nil
+		}
 		return nil
 	}
 

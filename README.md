@@ -210,6 +210,10 @@ make e2e-deps     # apt-get install smbclient
 - Prefer config-file `nt_hash` entries over plaintext `-u` passwords.
 - Binding `:445` requires elevated privileges; consider `--per-user-privdrop`
   (as root) so each connection runs with the authenticated user's permissions.
+- A connection has 60 seconds to log in. At most 64 connections (32 with a
+  process per connection) may be logging in at once; beyond that the server
+  closes the oldest one of the address that has the most of them. Connections
+  that are logged in are not affected.
 
 ## License
 

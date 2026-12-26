@@ -81,7 +81,7 @@ type NegotiatorOptions struct {
 // an SMB1 NEGOTIATE_PROTOCOL, reply with DialectRevision=0x02FF and loop back
 // to read the real SMB2 NEGOTIATE.
 func Negotiate(rw io.ReadWriter, opts NegotiatorOptions, log *slog.Logger) (*Connection, error) {
-	frame, err := transport.ReadFrame(rw, transport.MaxFrameSize)
+	frame, err := transport.ReadFrameGrowing(rw, maxLoginFrame)
 	if err != nil {
 		return nil, fmt.Errorf("read negotiate frame: %w", err)
 	}
@@ -92,7 +92,7 @@ func Negotiate(rw io.ReadWriter, opts NegotiatorOptions, log *slog.Logger) (*Con
 			return nil, fmt.Errorf("write smb2 upgrade response: %w", err)
 		}
 		// The client's next frame will be a real SMB2 NEGOTIATE.
-		frame, err = transport.ReadFrame(rw, transport.MaxFrameSize)
+		frame, err = transport.ReadFrameGrowing(rw, maxLoginFrame)
 		if err != nil {
 			return nil, fmt.Errorf("read smb2 negotiate after upgrade: %w", err)
 		}

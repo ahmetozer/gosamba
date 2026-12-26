@@ -3,6 +3,7 @@ package parent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -77,6 +78,10 @@ type ConnOptions struct {
 	// is the right degradation for the re-exec worker, where one process serves
 	// exactly one connection and there is no wider scope to have.
 	Sessions *SessionIndex
+
+	// LoginTimeout is how long a connection may take to log in; zero means
+	// loginTimeout.
+	LoginTimeout time.Duration
 
 	// OnAuthenticated, if non-nil, is invoked exactly once per session-setup
 	// that resolves a user (the first time the connection authenticates). The
@@ -285,10 +290,23 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 		}
 	}()
 
+	// End the connection if it has not logged in in time. A timer rather than
+	// a read deadline: it also covers a peer that keeps sending, or that does
+	// not take the server's responses.
+	timeout := opts.LoginTimeout
+	if timeout <= 0 {
+		timeout = loginTimeout
+	}
+	loginTimer := time.AfterFunc(timeout, func() {
+		log.Warn("closing connection: no login in time", "timeout", timeout)
+		_ = c.Close()
+	})
+	defer loginTimer.Stop()
+
 	// Wrap the connection in a bufio.Reader so we coalesce the small
 	// NBSS-header read with whatever else is on the wire — one syscall
-	// instead of two per frame.
-	br := bufio.NewReaderSize(c, 64*1024)
+	// instead of two per frame. It becomes a larger one after the login.
+	br := bufio.NewReaderSize(c, loginReadBuffer)
 	rw := &bufRW{r: br, w: c, c: c}
 
 	conn, err := Negotiate(rw, NegotiatorOptions{
@@ -412,6 +430,12 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 	// teardown was ordered by a different connection's SESSION_SETUP.
 	host.disp = dispatcher
 
+	// loggedIn lifts the limits that apply until the login. Only the read
+	// goroutine touches it: SESSION_SETUP always runs there, with nothing else
+	// in flight (see frameNeedsSerialExecution).
+	loggedIn := false
+	loginBytes := 0
+
 	// serveFrame executes one inbound frame's chain and sends its responses.
 	// It reports false when the connection must be dropped.
 	//
@@ -487,6 +511,12 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 						return false
 					}
 				}
+				if sess != nil && !loggedIn {
+					if !loginTimer.Stop() || !admittedFrom(ctx).login() {
+						return false // the socket is already being closed
+					}
+					loggedIn = true
+				}
 			default:
 				if !fd.Dispatch(cio, hdr, body, msgBytes) {
 					return false
@@ -511,7 +541,20 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 		if aborted.Load() {
 			return
 		}
-		frame, err := transport.ReadFrame(br, maxFrame)
+		var frame []byte
+		var err error
+		if loggedIn {
+			if br.Size() < connReadBuffer {
+				br = growReadBuffer(br, c)
+			}
+			frame, err = transport.ReadFrame(br, maxFrame)
+		} else {
+			frame, err = transport.ReadFrameGrowing(br, min(maxFrame, maxLoginFrame))
+			if loginBytes += len(frame); err == nil && loginBytes > maxLoginBytes {
+				log.Warn("closing connection: too much data before the login", "bytes", loginBytes)
+				return
+			}
+		}
 		if err != nil {
 			switch {
 			case aborted.Load():
@@ -572,4 +615,14 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 			}
 		})
 	}
+}
+
+// growReadBuffer replaces the small read buffer of a connection that has just
+// logged in, keeping what it already holds.
+func growReadBuffer(br *bufio.Reader, c net.Conn) *bufio.Reader {
+	held, _ := br.Peek(br.Buffered())
+	if len(held) == 0 {
+		return bufio.NewReaderSize(c, connReadBuffer)
+	}
+	return bufio.NewReaderSize(io.MultiReader(bytes.NewReader(held), c), connReadBuffer)
 }
