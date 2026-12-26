@@ -1,6 +1,7 @@
 package parent
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -123,7 +124,12 @@ func (m *usageMeter) start() {
 }
 
 func (m *usageMeter) run(s *usageScan) {
-	err := countDiskUsage(m.path, func(path string, info os.FileInfo) { m.passed(s, path, info) })
+	err := errors.New("the scan did not finish")
+	func() {
+		// Requests wait for the end of the scan.
+		defer contain(nil, "a scan of a share", nil)
+		err = scanDisk(m.path, func(path string, info os.FileInfo) { m.passed(s, path, info) })
+	}()
 	took := time.Since(s.started)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -395,6 +401,9 @@ func (m *usageMeter) used() uint64 {
 	}
 	return uint64(max(m.bytes, 0))
 }
+
+// scanDisk is indirected so that a test can make it fail.
+var scanDisk = countDiskUsage
 
 // countDiskUsage calls add for root and for everything below it that takes up
 // space. Files that vanish or cannot be read are left out; only a root that

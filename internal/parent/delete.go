@@ -333,6 +333,8 @@ func hasEntries(dir string) bool {
 // deleteOnRelease is deleteOnClose for a handle that ends without a CLOSE, where
 // no client is left to hear about a failure.
 func (o *Open) deleteOnRelease() {
+	// The locks and the descriptor are released after this, whatever happens.
+	defer contain(nil, "a delete-on-close", nil)
 	if err := o.deleteOnClose(); err != nil {
 		slog.Warn("delete-on-close failed", "path", o.namePath(), "err", err)
 	}

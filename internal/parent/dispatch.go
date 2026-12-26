@@ -808,9 +808,8 @@ func (s syntheticDirEntry) Type() os.FileMode { return os.ModeDir }
 // Info never hands back a nil os.FileInfo. The "." / ".." entries are built
 // from an os.Lstat that can fail (the directory can be renamed or removed
 // between the ReadDir and the stat), and a nil interface here would be
-// dereferenced by encodeDirRecord — panicking the whole server process, since
-// nothing in the serve path recovers. Reporting an error instead makes the
-// enumerator skip the entry.
+// dereferenced by encodeDirRecord, a panic that ends the connection. Reporting
+// an error instead makes the enumerator skip the entry.
 func (s syntheticDirEntry) Info() (os.FileInfo, error) {
 	if s.info == nil {
 		return nil, os.ErrNotExist
@@ -887,31 +886,37 @@ func (d *Dispatcher) releaseOpens(opens []*Open) {
 		if o == nil {
 			continue
 		}
-		unlock := lockOpenForRelease(o)
-		// A server-side-copy resume key is a capability naming this handle; it
-		// must not outlive it on any teardown path.
-		if d.Conn != nil {
-			d.Conn.resumeKeys.release(o)
+		d.releaseOpen(o)
+	}
+}
+
+// releaseOpen is releaseOpens for one handle. A panic leaves the others to be
+// released.
+func (d *Dispatcher) releaseOpen(o *Open) {
+	defer contain(d.Log, "the release of a handle", nil)
+	defer lockOpenForRelease(o)()
+	// A server-side-copy resume key is a capability naming this handle; it
+	// must not outlive it on any teardown path.
+	if d.Conn != nil {
+		d.Conn.resumeKeys.release(o)
+	}
+	// Give up the share-mode reservation first: these handles are gone for
+	// good (the tree, session or connection that owned them is being torn
+	// down), and a reservation nobody can ever release makes the file
+	// permanently unopenable by every client.
+	sharedShareModes.release(o)
+	if o.IsDurable && d.Conn != nil && d.Conn.Durable != nil {
+		d.Conn.Durable.Remove(o.DurableClientGuid, o.DurableCreateGuid)
+	}
+	o.deleteOnRelease()
+	untrackName(o)
+	if o.File != nil {
+		if d.locks != nil {
+			d.locks.releaseAll(o)
 		}
-		// Give up the share-mode reservation first: these handles are gone for
-		// good (the tree, session or connection that owned them is being torn
-		// down), and a reservation nobody can ever release makes the file
-		// permanently unopenable by every client.
-		sharedShareModes.release(o)
-		if o.IsDurable && d.Conn != nil && d.Conn.Durable != nil {
-			d.Conn.Durable.Remove(o.DurableClientGuid, o.DurableCreateGuid)
-		}
-		o.deleteOnRelease()
-		untrackName(o)
-		if o.File != nil {
-			if d.locks != nil {
-				d.locks.releaseAll(o)
-			}
-			o.closeUsage(nil)
-			o.File.Close()
-			o.File = nil
-		}
-		unlock()
+		o.closeUsage(nil)
+		o.File.Close()
+		o.File = nil
 	}
 }
 
@@ -1469,11 +1474,7 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 	}
 	trackName(open)
 	added := false
-	defer func() {
-		if !added {
-			untrackName(open)
-		}
-	}()
+	defer giveBack(open, &added)
 	if !isDir {
 		// Always open RW when possible so that later SET_INFO (truncate / EOF)
 		// or rename ops on this handle don't fail with EBADF. If RW fails
@@ -2334,6 +2335,8 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 	if open.IsDurable && d.Conn != nil && d.Conn.Durable != nil {
 		d.Conn.Durable.Remove(open.DurableClientGuid, open.DurableCreateGuid)
 	}
+	released := open.File == nil
+	defer giveBack(open, &released)
 	deleteErr := open.deleteOnClose()
 	// The attributes for the response, while the descriptor is there to ask.
 	//
@@ -2354,6 +2357,7 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		}
 		open.closeUsage(st)
 		open.File.Close()
+		released = true
 	}
 	if open.IsPipe {
 		// No POSTQUERY_ATTRIB echo here even when asked: a pipe has no times,
@@ -3871,9 +3875,10 @@ func (d *Dispatcher) handleChangeNotify(rw io.ReadWriter, hdr smb2.Header, body 
 	}
 
 	go func() {
+		defer contain(d.Log, "a watch", d.drop)
 		defer w.Close()
 		defer d.unregisterNotify(hdr.MessageID)
-		go w.Watch()
+		go d.runWatch(w)
 
 		var entries []smb2.NotifyEntry
 		cancelled := false
@@ -3936,6 +3941,11 @@ func (d *Dispatcher) handleChangeNotify(rw io.ReadWriter, hdr smb2.Header, body 
 			smb2.EncodeChangeNotifyResponse(smb2.ChangeNotifyResponse{Buffer: buf}))
 	}()
 	return true
+}
+
+func (d *Dispatcher) runWatch(w *inotify.Watcher) {
+	defer contain(d.Log, "a watch", d.drop)
+	w.Watch()
 }
 
 func actionForEvent(t inotify.EventType) uint32 {

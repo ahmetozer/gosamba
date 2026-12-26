@@ -260,6 +260,23 @@ func releaseOpen(o *Open) {
 	o.File.Close()
 }
 
+// releaseAlone is releaseOpen for one of several handles: a panic leaves the
+// others to be released.
+func releaseAlone(o *Open) {
+	defer contain(nil, "the release of a handle", nil)
+	releaseOpen(o)
+}
+
+// giveBack releases a handle that no session has, because a panic ended the
+// request before *done was set. The client never learned how the request ended,
+// so nothing is deleted.
+func giveBack(o *Open, done *bool) {
+	if !*done {
+		o.DeleteOnClose = false
+		releaseOpen(o)
+	}
+}
+
 // DurableTable holds durable opens keyed by (ClientGuid, CreateGuid). It is
 // server-scoped (created once and shared across every ServeConn) so an entry
 // survives the drop of the TCP connection that created it: a client that
@@ -491,7 +508,7 @@ func (t *DurableTable) Expire(now time.Time) int {
 	}
 	t.mu.Unlock()
 	for _, o := range expired {
-		releaseOpen(o)
+		releaseAlone(o)
 	}
 	return len(expired)
 }

@@ -301,6 +301,7 @@ func (d *Dispatcher) startLockWait(rw io.ReadWriter, hdr smb2.Header, sess *Sess
 // the connection's read loop has already returned and keeps serving other
 // requests while this one waits.
 func (d *Dispatcher) awaitLock(rw io.ReadWriter, hdr smb2.Header, sess *Session, open *Open, ops []lockOp, asyncID uint64, reg *notifyReg) {
+	defer contain(d.Log, "a lock wait", d.drop)
 	defer pendingLockWaits.Add(-1)
 	defer d.unregisterNotify(hdr.MessageID)
 
@@ -328,17 +329,21 @@ func (d *Dispatcher) awaitLock(rw io.ReadWriter, hdr smb2.Header, sess *Session,
 		// client would never learn that it holds the range. Whoever detaches a
 		// handle holds this lock and has cancelled its requests by the time it
 		// lets go, so none can slip through.
-		open.mu.RLock()
-		select {
-		case <-reg.cancel:
-			open.mu.RUnlock()
+		idx, cancelled, err := func() (int, bool, error) {
+			open.mu.RLock()
+			defer open.mu.RUnlock()
+			select {
+			case <-reg.cancel:
+				return 0, true, nil
+			default:
+			}
+			idx, err := d.applyLockOps(open, ops)
+			return idx, false, err
+		}()
+		switch {
+		case cancelled:
 			d.sendAsync(rw, hdr, sess, asyncID, smb2.StatusCancelled, interimLockBody)
 			return
-		default:
-		}
-		idx, err := d.applyLockOps(open, ops)
-		open.mu.RUnlock()
-		switch {
 		case err == nil:
 			d.sendAsync(rw, hdr, sess, asyncID, smb2.StatusSuccess, smb2.EncodeLockResponse())
 			return

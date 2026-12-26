@@ -328,11 +328,7 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 	}
 	trackName(open)
 	added := false
-	defer func() {
-		if !added {
-			untrackName(open)
-		}
-	}()
+	defer giveBack(open, &added)
 	open.nameBirth, _ = birthTime(osPath)
 	switch {
 	case truncatesStream(req.CreateDisposition):

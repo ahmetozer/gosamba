@@ -239,20 +239,27 @@ func releaseConnOpens(sessions *SessionTable, durable *DurableTable) {
 		// A directory can be durable too, so the table decides first and only
 		// then the descriptor, inside releaseOpen. That one also deletes what the
 		// client marked for deletion.
-		unlock := lockOpenForRelease(o)
-		if o.IsDurable && durable != nil &&
-			durable.Has(o.DurableClientGuid, o.DurableCreateGuid) {
-			durable.Detach(o.DurableClientGuid, o.DurableCreateGuid)
-		} else {
-			releaseOpen(o)
-		}
-		unlock()
+		releaseConnOpen(o, durable)
+	}
+}
+
+// releaseConnOpen disposes of one handle, so that a panic leaves the others to
+// be released.
+func releaseConnOpen(o *Open, durable *DurableTable) {
+	defer contain(nil, "the release of a handle", nil)
+	defer lockOpenForRelease(o)()
+	if o.IsDurable && durable != nil &&
+		durable.Has(o.DurableClientGuid, o.DurableCreateGuid) {
+		durable.Detach(o.DurableClientGuid, o.DurableCreateGuid)
+	} else {
+		releaseOpen(o)
 	}
 }
 
 // ServeConn drives one TCP connection through SMB2 NEGOTIATE → SESSION_SETUP.
 // Anything beyond SESSION_SETUP returns STATUS_INVALID_PARAMETER (Plan 4).
 func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint32, opts ConnOptions) {
+	defer contain(log, "a connection", nil)
 	defer c.Close()
 	log = log.With("remote", c.RemoteAddr().String())
 	log.Info("connection opened")
@@ -432,7 +439,8 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 	//
 	// sealedBy is the SessionId from the transform header of an encrypted
 	// frame, and zero (never a valid SessionId) for a plaintext one.
-	serveFrame := func(frame []byte, sealedBy uint64) bool {
+	serveFrame := func(frame []byte, sealedBy uint64) (keep bool) {
+		defer contain(log, "a request", nil) // keep is false then
 		fd := dispatcher.forFrame(sealedBy != 0)
 		// The chain's responses go back as one compounded frame however the
 		// chain ends: a chain that aborts the connection still owes the client
@@ -604,9 +612,13 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 		// this frame outright and the next read cannot disturb it.
 		f, sealed := frame, sealedBy
 		pool.submit(func() {
-			if !serveFrame(f, sealed) {
-				abort()
-			}
+			keep := false
+			defer func() {
+				if !keep {
+					abort()
+				}
+			}()
+			keep = serveFrame(f, sealed)
 		})
 	}
 }
