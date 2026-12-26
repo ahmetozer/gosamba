@@ -31,6 +31,6 @@ func shareStats(share config.ShareConfig) (totalUnits, freeUnits uint64, sectors
 	}
 	unit := uint64(spu) * uint64(bps)
 	limit := share.TimeMachineMaxSize / unit
-	used := (sharedUsage.meter(share.Path).used() + unit - 1) / unit
+	used := (sharedUsage.meter(share).used() + unit - 1) / unit
 	return min(total, limit), min(free, limit-min(limit, used)), spu, bps
 }

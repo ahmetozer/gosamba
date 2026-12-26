@@ -200,11 +200,15 @@ time_machine_max_size = "300G"   # optional
   files instead.
 - `time_machine_max_size` is the disk size that Macs are shown, with a unit of
   `M`, `G`, `T` or `P` (powers of 1024). Time Machine deletes old backups to stay
-  below it. The server only reports the size, it does not refuse writes beyond
-  it. Everything stored below the share's path counts as used.
-- The used space is measured in the background, at most once a minute and less
-  often if there are many files, so it can be up to about an hour old. Right
-  after a start, a Mac can see too much free space until the first count is done.
+  below it. If a client goes on anyway, writes that need more space fail with
+  "disk full" at about 2% beyond the limit, or a little later, because the server
+  counts again before it refuses anything. Deleting and overwriting always work.
+  Everything stored below the share's path counts as used.
+- What clients write and delete counts at once. The whole share is measured in the
+  background, at most once a minute and less often if there are many files, so
+  changes by other programs can take up to about an hour to show. Until the first
+  count after a start is done, a Mac can see too much free space and nothing is
+  refused.
 
 The share is not announced as a backup disk on the network. Connect to it in
 Finder first, then choose it in the Time Machine settings.

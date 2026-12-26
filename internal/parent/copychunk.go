@@ -306,8 +306,13 @@ func (d *Dispatcher) handleCopyChunk(rw io.ReadWriter, hdr smb2.Header, req smb2
 
 	var chunksWritten, totalWritten uint32
 	for _, ch := range cc.Chunks {
-		n, err := copyRange(target.File, source.File,
-			int64(ch.SourceOffset), int64(ch.TargetOffset), int64(ch.Length))
+		var n int64
+		err := target.room(ch.TargetOffset, uint64(ch.Length))
+		if err == nil {
+			n, err = copyRange(target.File, source.File,
+				int64(ch.SourceOffset), int64(ch.TargetOffset), int64(ch.Length))
+			target.written(n)
+		}
 		totalWritten += uint32(n)
 		if err != nil || n != int64(ch.Length) {
 			if err == nil {

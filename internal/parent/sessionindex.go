@@ -42,7 +42,7 @@ import (
 //	7. shareModeTable.mu
 //	8. resumeKeyTable.mu, lockManager's internal mutex, the nameLocks
 //	9. streamLocks
-//	10. openNames
+//	10. openNames, usageMeter.mu
 //
 // Levels 3→4 is the pre-existing dispatcher nesting (lockOpenForMessage holds
 // the handle for the length of a message, and handlers then call

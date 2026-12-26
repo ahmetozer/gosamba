@@ -27,6 +27,7 @@ type Tree struct {
 	ID    uint32
 	Share config.ShareConfig // Path is the real one, without symlinks
 	label string             // the volume's name, from the path as configured
+	usage *usageMeter        // nil without a limit on the share's size
 }
 
 // Open is a single open file/dir handle within a Session.
@@ -39,6 +40,7 @@ type Open struct {
 	File          *os.File // nil for dirs and streams
 	Tree          *Tree
 	DeleteOnClose bool
+	usage         *fileUsage // nil unless the share has a size limit and the client may write
 
 	// LinkPath is the in-share symlink this CREATE traversed to reach Path,
 	// and is EMPTY on every handle that did not traverse one.
@@ -281,7 +283,7 @@ func (s *Session) AddTree(share config.ShareConfig) *Tree {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.initTables()
-	t := &Tree{ID: s.nextTreeID.Add(1), Share: share, label: label}
+	t := &Tree{ID: s.nextTreeID.Add(1), Share: share, label: label, usage: sharedUsage.meter(share)}
 	s.trees[t.ID] = t
 	return t
 }

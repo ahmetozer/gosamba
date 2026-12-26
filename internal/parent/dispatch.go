@@ -907,6 +907,7 @@ func (d *Dispatcher) releaseOpens(opens []*Open) {
 			if d.locks != nil {
 				d.locks.releaseAll(o)
 			}
+			o.closeUsage(nil)
 			o.File.Close()
 			o.File = nil
 		}
@@ -1303,6 +1304,7 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 
 	// Apply disposition logic.
 	createAction := uint32(smb2.CreateActionOpened)
+	was := st
 	switch req.CreateDisposition {
 	case smb2.CreateDispositionOpen:
 		if !exists {
@@ -1418,6 +1420,9 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 	default:
 		d.respondError(rw, hdr, smb2.StatusInvalidParameter, sess)
 		return true
+	}
+	if tree.usage != nil && createAction != smb2.CreateActionOpened && st != nil {
+		tree.usage.replaced(osPath, was, st)
 	}
 	// The wantedDir/wantedNonDir checks that used to sit here now run before
 	// the switch, so a request that is going to be refused for asking for the
@@ -1616,6 +1621,9 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 		}
 	}
 	diskFileID, volumeID := unixInodeAndDev(qfidInfo)
+	if tree.usage != nil && open.File != nil && open.access&writeAccess != 0 && qfidInfo != nil {
+		open.usage = tree.usage.open(qfidInfo)
+	}
 
 	// Register a durable handle and collect the extra response contexts
 	// (DH2Q/DHnQ echo, RqLs lease grant) to append to the AAPL/MxAc/QFid set.
@@ -1996,7 +2004,11 @@ func (d *Dispatcher) handleWrite(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		d.respondError(rw, hdr, smb2.StatusFileLockConflict, sess)
 		return true
 	}
-	n, err := open.File.WriteAt(req.Data, int64(req.Offset))
+	var n int
+	if err = open.room(req.Offset, uint64(len(req.Data))); err == nil {
+		n, err = open.File.WriteAt(req.Data, int64(req.Offset))
+		open.written(int64(n))
+	}
 	if err != nil {
 		d.Log.Warn("write failed", "path", open.path(), "err", err)
 		d.respondError(rw, hdr, statusFromErr(err), sess)
@@ -2230,7 +2242,12 @@ func (d *Dispatcher) handleSetInfo(rw io.ReadWriter, hdr smb2.Header, body []byt
 // EISDIR anyway).
 func truncateOpen(open *Open, size int64) error {
 	if open.File != nil {
-		return open.File.Truncate(size)
+		if err := open.roomToExtend(size); err != nil {
+			return err
+		}
+		err := open.File.Truncate(size)
+		open.settleUsage(nil)
+		return err
 	}
 	return open.withPath(func(path string, _ os.FileInfo) error { return os.Truncate(path, size) })
 }
@@ -2335,6 +2352,7 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		if d.locks != nil {
 			d.locks.releaseAll(open)
 		}
+		open.closeUsage(st)
 		open.File.Close()
 	}
 	if open.IsPipe {

@@ -150,7 +150,7 @@ func TestCountDiskUsage_Links(t *testing.T) {
 	}
 	for _, root := range []string{dir, filepath.Join(outside, "share")} {
 		var total atomic.Uint64
-		if err := countDiskUsage(root, &total); err != nil {
+		if err := countDiskUsage(root, func(_ string, info os.FileInfo) { total.Add(uint64(diskBytes(info))) }); err != nil {
 			t.Fatal(err)
 		}
 		if n := total.Load(); n < testMiB || n >= 2*testMiB {

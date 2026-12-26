@@ -69,7 +69,8 @@ type ShareConfig struct {
 	// settings that such a share cannot work with.
 	TimeMachine bool
 	// TimeMachineMaxSize is the disk size in bytes that clients are shown for
-	// the share; 0 means that of the filesystem.
+	// the share, and a little more than what they can fill; 0 means that of the
+	// filesystem.
 	TimeMachineMaxSize uint64
 }
 

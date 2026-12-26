@@ -194,21 +194,22 @@ func spellingOf(path, name string) string {
 
 // lockName takes the lock for the object that o's name leads to and reports
 // whether the name still leads to what CREATE opened. The caller unlocks either
-// way. fs.ErrNotExist means the name is gone or belongs to something newer.
-func (o *Open) lockName() (unlock func(), err error) {
+// way, and gets what Lstat says about the name. fs.ErrNotExist means the name is
+// gone or belongs to something newer.
+func (o *Open) lockName() (info os.FileInfo, unlock func(), err error) {
 	// The descriptor keeps the inode number from being used again, so for a file
 	// that is all there is to compare. A directory or a symlink has none, and its
 	// number can come back with the next object; see nameBirth.
 	want := o.nameInfo
 	if want == nil && o.File != nil {
 		if want, err = o.File.Stat(); err != nil {
-			return func() {}, err
+			return nil, func() {}, err
 		}
 	}
 	mu := nameLock(want)
 	mu.Lock()
-	_, err = o.checkName(o.namePath(), want)
-	return mu.Unlock, err
+	info, err = o.checkName(o.namePath(), want)
+	return info, mu.Unlock, err
 }
 
 // checkName fails with fs.ErrNotExist unless path leads to want, which is
@@ -283,7 +284,7 @@ func (o *Open) deleteOnClose() error {
 	// link to a directory, delete the directory and everything in it.
 	//
 	// Another handle can rename it until the lock is held.
-	unlock, err := o.lockName()
+	info, unlock, err := o.lockName()
 	defer unlock()
 	victim := o.namePath()
 	// Never let DELETE_ON_CLOSE on the tree root remove the shared
@@ -304,6 +305,9 @@ func (o *Open) deleteOnClose() error {
 			err = removeStreamXattr(victim, o.StreamName)
 		} else {
 			err = os.Remove(victim)
+			if err == nil && o.Tree != nil && o.Tree.usage != nil && isLastName(info) {
+				o.Tree.usage.replaced(victim, info, nil)
+			}
 		}
 	}
 	// An already-vanished path is not an error: the client's intent (the
@@ -350,13 +354,19 @@ func (o *Open) deleteOnRelease() {
 // pointed at untouched. That is the only answer consistent with the
 // source side above.
 func (o *Open) rename(newPath string, replace bool) error {
-	unlock, err := o.lockName()
+	info, unlock, err := o.lockName()
 	defer unlock()
 	if err != nil {
 		return err
 	}
 	from := o.namePath()
 	others := otherSpellings(from)
+	var target os.FileInfo // what the rename replaces, if that has to be known
+	if replace && o.Tree != nil && o.Tree.usage != nil {
+		if target, err = os.Lstat(newPath); err != nil || os.SameFile(info, target) || !isLastName(target) {
+			target = nil
+		}
+	}
 	if replace {
 		err = os.Rename(from, newPath)
 	} else {
@@ -364,6 +374,9 @@ func (o *Open) rename(newPath string, replace bool) error {
 	}
 	if err != nil {
 		return err
+	}
+	if target != nil {
+		o.Tree.usage.replaced(newPath, target, nil)
 	}
 	// Only the name moved. A link handle keeps reading and writing the same
 	// target, and its Path stays, because that is not the name that moved.

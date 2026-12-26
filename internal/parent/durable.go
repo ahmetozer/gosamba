@@ -256,6 +256,7 @@ func releaseOpen(o *Open) {
 		return
 	}
 	sharedLockManager.releaseAll(o)
+	o.closeUsage(nil)
 	o.File.Close()
 }
 
