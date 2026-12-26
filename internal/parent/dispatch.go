@@ -3721,15 +3721,22 @@ func (d *Dispatcher) handleChangeNotify(rw io.ReadWriter, hdr smb2.Header, body 
 		return true
 	}
 
-	w, err := inotify.New(open.Path)
+	watchTree := req.Flags&smb2.NotifyWatchTree != 0
+	w, err := inotify.NewWatcher(open.Path, watchTree)
 	if err != nil {
 		d.Log.Warn("inotify init failed", "path", open.Path, "err", err)
-		d.respondError(rw, hdr, smb2.StatusNotSupported, sess)
+		status := smb2.StatusNotSupported
+		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOSPC) {
+			// The system's limit on inotify instances or watches. It passes when
+			// other requests end, but macOS takes NOT_SUPPORTED as final and only
+			// polls from then on, for the whole share. This one it tries again.
+			status = smb2.StatusInsufficientResources
+		}
+		d.respondError(rw, hdr, status, sess)
 		return true
 	}
 
 	asyncID := d.nextAsyncID()
-	watchTree := req.Flags&smb2.NotifyWatchTree != 0
 	filter := req.CompletionFilter
 	maxOut := req.OutputBufferLength
 

@@ -5,8 +5,11 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/ahmetozer/gosamba/internal/smb2"
 )
@@ -184,5 +187,77 @@ func TestFix_RelatedNotifySentinelWithoutCreateKeepsOldError(t *testing.T) {
 	if got := frameStatus(t, &buf); got != smb2.StatusInvalidParameter {
 		t.Fatalf("related CHANGE_NOTIFY sentinel with no CREATE = %#x, want STATUS_INVALID_PARAMETER (%#x)",
 			uint32(got), uint32(smb2.StatusInvalidParameter))
+	}
+}
+
+// TestFix_NotifyRecoversFromTheLimit: at the system's limit of inotify instances
+// the client was told that the server has no notifications at all. macOS then
+// polls the whole share until it is mounted again.
+func TestFix_NotifyRecoversFromTheLimit(t *testing.T) {
+	shareDir := t.TempDir()
+	d, sess, tree := newTestDispatcher(t, shareDir)
+	open := notifyDirHandle(t, sess, tree, shareDir, "watched")
+	hdr := smb2.Header{Command: smb2.CommandChangeNotify, MessageID: 11}
+	body := buildChangeNotifyBody(open.FileID, 0, 64*1024, smb2.NotifyFileName)
+
+	// No new descriptors gives the same EMFILE as no new instances, without
+	// taking those of every other process of this user.
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	none := limit
+	none.Cur = 0
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &none); err != nil {
+		t.Skip("cannot lower the limit:", err)
+	}
+	var buf bytes.Buffer
+	d.handleChangeNotify(&buf, hdr, body, sess)
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if got := frameStatus(t, &buf); got != smb2.StatusInsufficientResources {
+		t.Errorf("CHANGE_NOTIFY at the limit = %#x, want INSUFFICIENT_RESOURCES", uint32(got))
+	}
+
+	w := &syncWriter{}
+	d.handleChangeNotify(w, hdr, body, sess)
+	if h := awaitFrame(t, w, 1, 2*time.Second); smb2.Status(h.Status) != smb2.StatusPending {
+		t.Errorf("CHANGE_NOTIFY after the limit = %#x, want PENDING", h.Status)
+	}
+	d.CancelAllNotifies()
+	waitFor(t, "the watch to end", func() bool { return notifyRegCount(d) == 0 })
+}
+
+// TestFix_NotifyWatchesOnlyWhatIsAsked: without WATCH_TREE only the directory
+// itself is of interest, but every directory below it took one of the system's
+// watches too.
+func TestFix_NotifyWatchesOnlyWhatIsAsked(t *testing.T) {
+	watches := func() (n int) {
+		infos, _ := filepath.Glob("/proc/self/fdinfo/*")
+		for _, info := range infos {
+			b, _ := os.ReadFile(info)
+			n += strings.Count(string(b), "inotify wd:")
+		}
+		return n
+	}
+	if _, err := os.Stat("/proc/self/fdinfo"); err != nil {
+		t.Skip("cannot count watches here")
+	}
+	shareDir := t.TempDir()
+	d, sess, tree := newTestDispatcher(t, shareDir)
+	open := notifyDirHandle(t, sess, tree, shareDir, "watched")
+	if err := os.MkdirAll(filepath.Join(open.Path, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for flags, want := range map[uint16]int{0: 1, smb2.NotifyWatchTree: 3} {
+		before := watches()
+		d.handleChangeNotify(&syncWriter{}, smb2.Header{Command: smb2.CommandChangeNotify, MessageID: 12},
+			buildChangeNotifyBody(open.FileID, flags, 64*1024, smb2.NotifyFileName), sess)
+		if got := watches() - before; got != want {
+			t.Errorf("flags %d: %d watches for a tree of 3 directories, want %d", flags, got, want)
+		}
+		d.CancelAllNotifies()
+		waitFor(t, "the watch to end", func() bool { return notifyRegCount(d) == 0 && watches() == before })
 	}
 }
