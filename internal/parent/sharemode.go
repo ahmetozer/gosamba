@@ -338,34 +338,6 @@ func (t *shareModeTable) release(o *Open) {
 	t.wakeLocked(key)
 }
 
-// transfer moves a reservation from one *Open to another without ever giving up
-// the slot. A durable-handle reclaim (DH2C/DHnC) builds a fresh Open around the
-// same file and the same granted access, so the reservation must follow it
-// rather than be released and re-acquired: release-then-acquire opens a window
-// in which another client could take a conflicting mode, and would also let the
-// reclaim fail for a reason the client cannot act on.
-func (t *shareModeTable) transfer(from, to *Open) {
-	if from == nil || to == nil || from == to {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	key, ok := t.owners[from]
-	if !ok {
-		return
-	}
-	delete(t.owners, from)
-	ents := t.byFile[key]
-	for i := range ents {
-		if ents[i].owner == from {
-			ents[i].owner = to
-			break
-		}
-	}
-	t.owners[to] = key
-	t.byFile[key] = ents
-}
-
 // store writes back a file's entry list, dropping the map slot entirely when it
 // is empty so the table does not accumulate keys for files nobody has open.
 func (t *shareModeTable) store(key fileKey, ents []shareModeEntry) {

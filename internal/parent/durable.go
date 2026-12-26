@@ -15,7 +15,6 @@ import (
 	"io"
 	"os"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/ahmetozer/gosamba/internal/smb2"
@@ -245,22 +244,9 @@ func releaseOpen(o *Open) {
 	if o == nil {
 		return
 	}
-	// Every caller of releaseOpen is disposing of the handle permanently —
-	// durable expiry, a superseded detached entry, lazy eviction — so its
-	// share-mode reservation dies with it. The one path that is NOT a disposal,
-	// a DH2C/DHnC reclaim, uses releaseOpenKeepShareMode instead and hands the
-	// reservation to the replacement handle.
+	// The handle is gone for good, so its share-mode reservation goes with it.
 	sharedShareModes.release(o)
-	releaseOpenKeepShareMode(o)
-}
-
-// releaseOpenKeepShareMode is releaseOpen without the share-mode drop: it frees
-// the descriptor and byte-range locks but leaves the open's reservation in the
-// process-global table. Only the durable-reclaim path may use it, and only
-// because it transfers that reservation to the replacement Open (or releases it
-// explicitly if the reclaim fails).
-func releaseOpenKeepShareMode(o *Open) {
-	if o == nil || o.File == nil {
+	if o.File == nil {
 		return
 	}
 	sharedLockManager.releaseAll(o)
@@ -522,11 +508,10 @@ func durableLookupKey(rec durableReconnect) [16]byte {
 }
 
 // handleDurableReconnect attempts to reclaim a durable open for a DH2C/DHnC
-// reconnect. On success it re-opens the backing file, restores the original
-// FileID into the new session, writes a SUCCESS CREATE response carrying the
-// response context that the governing spec section prescribes, and returns
-// true. It returns false if no live entry exists (caller then sends
-// OBJECT_NAME_NOT_FOUND).
+// reconnect. On success it moves the original open into the new session, writes
+// a SUCCESS CREATE response carrying the response context that the governing
+// spec section prescribes, and returns true. It returns false if no live entry
+// exists (caller then sends OBJECT_NAME_NOT_FOUND).
 //
 // lr is the RqLs create context parsed from the same CREATE. A client that
 // asks to reconnect a durable handle is required to ask for a lease in the
@@ -538,106 +523,38 @@ func (d *Dispatcher) handleDurableReconnect(rw io.ReadWriter, hdr smb2.Header, s
 	if d.Conn == nil || d.Conn.Durable == nil {
 		return false
 	}
-	saved, ok := d.Conn.Durable.reclaimForReconnect(d.Conn.ClientGuid, durableLookupKey(rec), tree.Share.Name, sess.User.Name)
+	open, ok := d.Conn.Durable.reclaimForReconnect(d.Conn.ClientGuid, durableLookupKey(rec), tree.Share.Name, sess.User.Name)
 	if !ok {
 		return false
 	}
 	// reclaimForReconnect above already enforced all three MS-SMB2 §3.3.5.9.7
 	// preconditions — same share, same user, and the owning connection gone —
-	// so saved is non-nil only for a legitimate reconnect.
+	// so open is non-nil only for a legitimate reconnect.
 
-	// The saved descriptor belonged to the dropped connection; close it so we
-	// don't leak the fd, then re-open fresh below. Release its byte-range
-	// locks first: on darwin, locks do not survive a durable reclaim (unlike
-	// linux OFD locks, which live in the kernel and are unaffected by which
-	// *os.File we're using); this is an accepted darwin limitation. Doing
-	// this also prevents the global lock table from leaking entries.
+	// A reclaimed handle is the SAME open continuing, so it is moved to the new
+	// session as it is. Its descriptor, byte-range locks and share-mode
+	// reservation were never given up, so no other client can have taken them,
+	// and it stays on the file it was opened on even if another file has taken
+	// that name since. Re-opening by path would lose all of that.
 	//
-	// The share-mode reservation is the exception: a reclaimed durable handle
-	// is the SAME open continuing, so it must keep its deny mode rather than
-	// drop it and race some other client for it again. It is handed to the
-	// replacement Open once the reclaim is certain to succeed; the deferred
-	// release below covers every way this function can still bail out, so a
-	// failed reclaim can never strand a reservation on a handle that no longer
-	// exists.
-	releaseOpenKeepShareMode(saved)
-	reclaimed := false
-	defer func() {
-		if !reclaimed {
-			sharedShareModes.release(saved)
-		}
-	}()
-
-	// Re-open the backing file with a fresh descriptor on the same path. The
-	// original *os.File belonged to the dropped connection; we cannot assume
-	// it is still valid, so we always re-open.
-	//
-	// A reclaimed handle is the SAME open continuing, so it also keeps the
-	// symlink it was opened through (LinkPath). The re-open still targets
-	// saved.Path — the link's target, which is what the descriptor must sit on —
-	// but a later DELETE_ON_CLOSE or rename must still act on the link. Dropping
-	// LinkPath here would make a durable reconnect silently re-point those two
-	// operations at the target.
-	open := &Open{
-		FileID:            saved.FileID,
-		Path:              saved.Path,
-		LinkPath:          saved.LinkPath,
-		IsDir:             saved.IsDir,
-		Tree:              tree,
-		GrantedAccess:     saved.GrantedAccess,
-		DeleteOnClose:     saved.DeleteOnClose,
-		IsDurable:         true,
-		DurableClientGuid: d.Conn.ClientGuid,
-		DurableCreateGuid: durableLookupKey(rec),
-	}
+	// Held from before publication until the response is built; see the
+	// equivalent comment in handleCreate. Nothing else holds this lock for long:
+	// the session that owned the handle was emptied before the entry detached,
+	// so a request of the old connection that still waits here finds no handle.
+	open.mu.Lock()
+	defer open.mu.Unlock()
+	open.Tree = tree
 	var st os.FileInfo
-	if !open.IsDir {
-		f, err := os.OpenFile(open.Path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
-		if err != nil {
-			// Falling back to read-only while still reporting the saved
-			// GrantedAccess would hand the client a handle that lies about
-			// itself: it says it may write, the descriptor cannot, and the
-			// first WRITE fails mid-stream. The client does no post-reclaim
-			// validation, so it would never see it coming. Refuse the reclaim
-			// instead — a failed reconnect makes the client re-open the file
-			// fresh, which is a clean error at a point it can handle.
-			if open.GrantedAccess&durableWriteAccess != 0 {
-				d.Log.Warn("durable reconnect refused: file is no longer writable",
-					"path", open.Path, "share", tree.Share.Name, "err", err)
-				return false
-			}
-			f, err = os.OpenFile(open.Path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-			if err != nil {
-				// The file vanished while detached — treat as no longer
-				// reclaimable.
-				return false
-			}
-		}
-		open.File = f
-		st, _ = f.Stat()
+	if open.File != nil {
+		st, _ = open.File.Stat()
 	} else {
 		st, _ = os.Lstat(open.Path)
 	}
-
-	// The reclaim is now certain to succeed, so move the saved handle's
-	// share-mode reservation onto the replacement rather than releasing and
-	// re-acquiring it: a transfer never gives up the slot, so no other client
-	// can slip a conflicting deny mode in, and no duplicate entry is created.
-	sharedShareModes.transfer(saved, open)
-	reclaimed = true
-
-	// Held from before publication until the response is built; see the
-	// equivalent comment in handleCreate. This path writes open.IsDurable after
-	// AddOpen, which a concurrent release reads, and reads open.File to build
-	// the response.
-	open.mu.Lock()
-	defer open.mu.Unlock()
 	if !sess.AddOpen(open) {
 		// The session went away while the reclaim was running. The reclaim has
-		// already consumed the durable entry and moved the saved handle's
-		// share-mode reservation onto this Open, so both are ours to give back
-		// — nothing else can reach this handle now. The re-registration below
-		// has not run, so there is no new durable entry either.
+		// already consumed the durable entry, so the handle is ours to give
+		// back — nothing else can reach it now. The re-registration below has
+		// not run, so there is no new durable entry either.
 		d.Log.Warn("session torn down under a durable reconnect; releasing the reclaimed handle",
 			"path", open.Path, "share", tree.Share.Name)
 		releaseOpen(open)

@@ -43,12 +43,11 @@ type Open struct {
 	// It exists because the two halves of a handle refer to different objects
 	// once a symlink is involved. Path is the link's TARGET — that is what the
 	// descriptor is open on, what READ and WRITE move bytes through, what
-	// QUERY_INFO reports, what the share-mode and byte-range-lock tables are
-	// keyed by, and what a durable reclaim re-opens. Making it the target is
-	// what made an in-share symlink openable at all (see handleCreate), and it
-	// is deliberate: a handle whose metadata described the link while its data
-	// came from the target would report a size that does not match what READ
-	// returns.
+	// QUERY_INFO reports, and what the share-mode and byte-range-lock tables are
+	// keyed by. Making it the target is what made an in-share symlink openable
+	// at all (see handleCreate), and it is deliberate: a handle whose metadata
+	// described the link while its data came from the target would report a size
+	// that does not match what READ returns.
 	//
 	// But the handle's NAME is still the link. DELETE_ON_CLOSE and
 	// FileRenameInformation are namespace operations, and running them against
@@ -81,8 +80,7 @@ type Open struct {
 	// GrantedAccess is the access mask the CREATE actually granted on this
 	// handle. Reported back via FileAccessInformation / FileAllInformation —
 	// macOS reads this to decide whether to even attempt READ/WRITE/QUERY_DIR
-	// on the handle. See durableWriteAccess for the bits that oblige the
-	// server to keep a writable descriptor behind the handle.
+	// on the handle.
 	GrantedAccess uint32
 
 	// Durable handle bookkeeping. When IsDurable is set, this Open is
@@ -134,15 +132,6 @@ func (o *Open) namePath() string {
 	}
 	return o.Path
 }
-
-// durableWriteAccess is the set of GrantedAccess bits that promise the client
-// it may modify the file through this handle. A handle carrying any of them
-// must sit on a writable descriptor: the client trusts the granted mask and
-// issues WRITE / SET_INFO without re-checking, so a read-only descriptor behind
-// such a mask surfaces as a failure mid-transfer rather than at open time.
-// It is the same set of bits handleCreate treats as "wants write".
-const durableWriteAccess = smb2.AccessFileWriteData | smb2.AccessFileAppendData |
-	smb2.AccessGenericWrite | smb2.AccessGenericAll
 
 // Session holds per-SMB-session state once auth completes.
 type Session struct {

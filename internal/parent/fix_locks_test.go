@@ -321,6 +321,27 @@ func TestLockBlockingCancelCompletesRequest(t *testing.T) {
 	d.locks.releaseAll(openB)
 }
 
+// TestLockCancelledRequestTakesNoLock proves a parked LOCK that was cancelled
+// does not take the range when it becomes free. The handle can be a durable one
+// that outlives the connection, and it would come back to the client with a
+// lock the client does not know about.
+func TestLockCancelledRequestTakesNoLock(t *testing.T) {
+	d, sess, open, _ := openPair(t, "cancelled.bin")
+	reg := &notifyReg{open: open, cancel: make(chan struct{}), status: smb2.StatusCancelled}
+	close(reg.cancel)
+
+	w := &syncWriter{}
+	pendingLockWaits.Add(1) // awaitLock gives this back
+	d.awaitLock(w, smb2.Header{Command: smb2.CommandLock, MessageID: 23}, sess, open,
+		[]lockOp{{el: smb2.LockElement{Offset: 0, Length: 100}, kind: lockExclusive}}, 1, reg)
+	if h := awaitFrame(t, w, 1, time.Second); smb2.Status(h.Status) != smb2.StatusCancelled {
+		t.Errorf("completion status = 0x%08X, want STATUS_CANCELLED", h.Status)
+	}
+	if n := len(d.locks.snapshotRanges(open)); n != 0 {
+		t.Errorf("the cancelled request took %d lock(s)", n)
+	}
+}
+
 // --- finding 3: bounded table, cheap hot path --------------------------------
 
 // TestLockTableCapsTrackedRanges proves a client cannot grow the lock table

@@ -322,7 +322,20 @@ func (d *Dispatcher) awaitLock(rw io.ReadWriter, hdr smb2.Header, sess *Session,
 		// it, or a release would wait out this request's whole timeout.
 		// handleLock's own call is left alone — it already runs under this
 		// lock, held exclusively for the length of the message.
+		//
+		// A cancelled request must not take the lock any more. Its handle may
+		// be a durable one that lives on without this connection, and the
+		// client would never learn that it holds the range. Whoever detaches a
+		// handle holds this lock and has cancelled its requests by the time it
+		// lets go, so none can slip through.
 		open.mu.RLock()
+		select {
+		case <-reg.cancel:
+			open.mu.RUnlock()
+			d.sendAsync(rw, hdr, sess, asyncID, smb2.StatusCancelled, interimLockBody)
+			return
+		default:
+		}
 		idx, err := d.applyLockOps(open, ops)
 		open.mu.RUnlock()
 		switch {

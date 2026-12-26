@@ -390,14 +390,13 @@ func TestFixSession_FinishedSessionKeepsItsUser(t *testing.T) {
 
 // --- durable reclaim must not downgrade a handle ----------------------------
 
-// TestFixSession_DurableReclaimRefusesReadOnlyDowngrade is the regression test
-// for a reclaim that reported SUCCESS while quietly handing back a read-only
-// descriptor under a GrantedAccess that still promised write. The client does
-// no post-reclaim validation, so the lie surfaced as a failed WRITE mid-stream.
-func TestFixSession_DurableReclaimRefusesReadOnlyDowngrade(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root opens read-only files O_RDWR, so the downgrade cannot be provoked")
-	}
+// TestFixSession_DurableReclaimIsNotDowngraded guards against a reclaim that
+// reports SUCCESS while handing back a read-only descriptor under a
+// GrantedAccess that still promises write. The client does no post-reclaim
+// validation, so the lie would surface as a failed WRITE mid-stream. The
+// reclaimed handle is the original one, so losing write permission on the file
+// in the meantime does not change what it can do.
+func TestFixSession_DurableReclaimIsNotDowngraded(t *testing.T) {
 	shareDir := t.TempDir()
 	path := filepath.Join(shareDir, "rw.txt")
 	if err := os.WriteFile(path, []byte("hello"), 0o644); err != nil {
@@ -406,13 +405,6 @@ func TestFixSession_DurableReclaimRefusesReadOnlyDowngrade(t *testing.T) {
 	d, sess, _, tbl := newDurableDispatcher(t, shareDir)
 
 	fileID, createGuid := fixSessionDurableCreate(t, d, sess, "rw.txt")
-	open := sess.GetOpen(fileID)
-	if open == nil {
-		t.Fatal("durable open missing from the session")
-	}
-	if open.GrantedAccess&durableWriteAccess == 0 {
-		t.Fatalf("GrantedAccess 0x%08X carries no write bit; the test proves nothing", open.GrantedAccess)
-	}
 
 	// Drop the connection, then make the file unwritable underneath us.
 	sess.RemoveOpen(fileID)
@@ -420,21 +412,20 @@ func TestFixSession_DurableReclaimRefusesReadOnlyDowngrade(t *testing.T) {
 	if err := os.Chmod(path, 0o444); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
 
 	sess2 := &Session{}
 	sess2.AddTree(d.Shares[0])
 	status, _ := fixSessionDurableReconnect(t, d, sess2, "rw.txt", fileID, createGuid)
-	if status != smb2.StatusObjectNameNotFound {
-		t.Fatalf("reclaim status = 0x%08X, want OBJECT_NAME_NOT_FOUND (the client must re-open fresh)", status)
+	if status != smb2.StatusSuccess {
+		t.Fatalf("reclaim status = 0x%08X, want SUCCESS", status)
 	}
-	if sess2.OpenCount() != 0 {
-		t.Error("a refused reclaim still installed a handle in the session")
+	if _, err := sess2.GetOpen(fileID).File.WriteAt([]byte("H"), 0); err != nil {
+		t.Errorf("reclaimed handle reports write access but cannot write: %v", err)
 	}
 }
 
-// TestFixSession_DurableReclaimStillWorksWhenWritable is the positive control:
-// the refusal must be limited to the downgrade case.
+// TestFixSession_DurableReclaimStillWorksWhenWritable is the ordinary case: the
+// file did not change while the client was away.
 func TestFixSession_DurableReclaimStillWorksWhenWritable(t *testing.T) {
 	shareDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(shareDir, "rw.txt"), []byte("hello"), 0o644); err != nil {
@@ -483,7 +474,7 @@ func TestFixSession_DurableReclaimReadOnlyShareStillReclaims(t *testing.T) {
 	if open == nil {
 		t.Fatal("durable open missing from the session")
 	}
-	if open.GrantedAccess&durableWriteAccess != 0 {
+	if open.GrantedAccess&smb2.AccessFileWriteData != 0 {
 		t.Fatalf("read-only share granted write bits (0x%08X)", open.GrantedAccess)
 	}
 
