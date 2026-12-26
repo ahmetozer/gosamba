@@ -23,9 +23,21 @@ type pendingResponses struct {
 	msgs []pendingMsg
 }
 
-// pendingMsg is one finished but unsealed SMB2 response. buf holds
-// transport.FrameHeaderSize bytes of reserved NBSS headroom followed by the
-// message itself.
+// responseHeadroom is the room in front of the message in every response
+// buffer: for the NBSS header and, when the response is encrypted, for the
+// transform header behind it. An unencrypted response is sent from
+// smb3.TransformHeaderSize on, so its NBSS header is next to the message too.
+const responseHeadroom = transport.FrameHeaderSize + smb3.TransformHeaderSize
+
+// newResponseBuffer returns a zeroed buffer for a message of n bytes, which
+// starts at responseHeadroom. The spare capacity takes the AEAD tag, so that
+// the message can be encrypted where it is.
+func newResponseBuffer(n int) []byte {
+	return make([]byte, responseHeadroom+n, responseHeadroom+n+smb3.TagSize)
+}
+
+// pendingMsg is one finished but unsealed SMB2 response. buf comes from
+// newResponseBuffer.
 //
 // sess and encrypt are captured when the response is produced rather than when
 // it is sent, because they decide which frame the response can share: one
@@ -43,7 +55,8 @@ type pendingMsg struct {
 // A Dispatcher that is not running a chain — a unit test driving a single
 // handler against a plain buffer — has no buffer, and the response goes
 // straight out as its own frame, exactly as it did before compounding existed.
-// buf must carry transport.FrameHeaderSize bytes of NBSS headroom at the front.
+// buf comes from newResponseBuffer and belongs to the connection from here on:
+// it is encrypted in place and handed to the writer goroutine.
 func (d *Dispatcher) emit(rw io.Writer, sess *Session, buf []byte) {
 	encrypt := d.willEncryptResponse(sess)
 	if d.pending != nil {
@@ -106,10 +119,10 @@ func (d *Dispatcher) sendCompound(rw io.Writer, msgs []pendingMsg) {
 		total += compoundMemberLen(msgs[i].buf, i == last)
 	}
 
-	out := make([]byte, transport.FrameHeaderSize+total)
-	off := transport.FrameHeaderSize
+	out := newResponseBuffer(total)
+	off := responseHeadroom
 	for i := range msgs {
-		src := msgs[i].buf[transport.FrameHeaderSize:]
+		src := msgs[i].buf[responseHeadroom:]
 		n := compoundMemberLen(msgs[i].buf, i == last)
 		msg := out[off : off+n]
 		// out is freshly allocated, so the bytes past the copy — the padding —
@@ -128,16 +141,16 @@ func (d *Dispatcher) sendCompound(rw io.Writer, msgs []pendingMsg) {
 	}
 
 	if encrypt {
-		_ = d.sendEncrypted(rw, sess, out[transport.FrameHeaderSize:])
+		_ = d.sendEncrypted(rw, sess, out)
 		return
 	}
-	_ = d.sendPreframed(rw, out)
+	_ = d.sendPreframed(rw, out[smb3.TransformHeaderSize:])
 }
 
 // compoundMemberLen is how many bytes a member occupies inside a compounded
 // frame: its own length, rounded up to an 8-byte boundary unless it is last.
 func compoundMemberLen(buf []byte, last bool) int {
-	n := len(buf) - transport.FrameHeaderSize
+	n := len(buf) - responseHeadroom
 	if last {
 		return n
 	}
@@ -145,15 +158,14 @@ func compoundMemberLen(buf []byte, last bool) int {
 }
 
 // sealAndSend signs or encrypts one standalone message and queues it.
-// buf carries transport.FrameHeaderSize bytes of NBSS headroom at the front.
+// buf comes from newResponseBuffer and must not be used afterwards.
 func (d *Dispatcher) sealAndSend(rw io.Writer, sess *Session, buf []byte, encrypt bool) error {
-	msg := buf[transport.FrameHeaderSize:]
-	d.settleCredits(msg)
+	d.settleCredits(buf[responseHeadroom:])
 	if encrypt {
-		return d.sendEncrypted(rw, sess, msg)
+		return d.sendEncrypted(rw, sess, buf)
 	}
-	d.signResponse(sess, msg)
-	return d.sendPreframed(rw, buf)
+	d.signResponse(sess, buf[responseHeadroom:])
+	return d.sendPreframed(rw, buf[smb3.TransformHeaderSize:])
 }
 
 // signResponse signs msg in place when the session has a signing key. A
@@ -166,20 +178,22 @@ func (d *Dispatcher) signResponse(sess *Session, msg []byte) {
 	smb3.SignMessage(uint16(d.Conn.Selection.SigningAlgo), sess.SigningKey, msg)
 }
 
-// sendEncrypted wraps msg — which may be a whole compounded frame — in one SMB3
-// transform header and queues the result.
-func (d *Dispatcher) sendEncrypted(rw io.Writer, sess *Session, msg []byte) error {
-	enc, err := smb3.EncryptTransform(uint16(d.Conn.Selection.Cipher), sess.S2CCipherKey, sess.ID, msg)
+// sendEncrypted wraps the message in buf — which may be a whole compounded
+// frame — in one SMB3 transform header and queues the result. It encrypts in
+// place: for a READ the same buffer takes the data from the disk and goes to
+// the socket.
+func (d *Dispatcher) sendEncrypted(rw io.Writer, sess *Session, buf []byte) error {
+	enc, err := smb3.EncryptInPlace(uint16(d.Conn.Selection.Cipher), sess.S2CCipherKey, sess.ID, buf[transport.FrameHeaderSize:])
 	if err != nil {
 		if d.Log != nil {
 			d.Log.Warn("response encryption failed", "err", err)
 		}
 		return err
 	}
-	// EncryptTransform builds the transform header into a buffer of its own,
-	// so the frame header has to be prepended here.
-	buf := make([]byte, transport.FrameHeaderSize+len(enc))
-	copy(buf[transport.FrameHeaderSize:], enc)
+	if &enc[0] != &buf[transport.FrameHeaderSize] {
+		// The buffer had no room for the tag, so enc is a copy.
+		buf = append(make([]byte, transport.FrameHeaderSize, transport.FrameHeaderSize+len(enc)), enc...)
+	}
 	return d.sendPreframed(rw, buf)
 }
 

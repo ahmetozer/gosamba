@@ -415,6 +415,26 @@ func TestReadAlloc_SingleAllocation(t *testing.T) {
 	t.Logf("cleartext READ: %.0f allocs/op", allocs)
 }
 
+// TestReadAlloc_EncryptedReadHoldsThePayloadOnce proves that encryption happens
+// in the buffer the file was read into.
+func TestReadAlloc_EncryptedReadHoldsThePayloadOnce(t *testing.T) {
+	const size = 512 << 10
+	for _, cipher := range []smb2.Cipher{smb2.CipherAES128GCM, smb2.CipherAES256GCM} {
+		rig := newReadallocRig(t, size)
+		rig.encrypt(t, cipher)
+		body := buildReadBody(rig.open.FileID, 0, size)
+		perOp := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				rig.d.handleRead(discardRW{}, readHdr(), body, rig.sess)
+			}
+		}).AllocedBytesPerOp()
+		if perOp > size+size/4 {
+			t.Errorf("cipher %#x: encrypted READ allocated %d B/op for %d bytes of data", uint16(cipher), perOp, size)
+		}
+	}
+}
+
 // --- Defect 3: WRITE is clamped to MaxWriteSize ---------------------------
 
 // TestWriteAlloc_ExceedsMaxWriteSize proves a WRITE larger than the advertised

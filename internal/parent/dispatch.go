@@ -22,7 +22,6 @@ import (
 	"github.com/ahmetozer/gosamba/internal/inotify"
 	"github.com/ahmetozer/gosamba/internal/smb2"
 	"github.com/ahmetozer/gosamba/internal/smb3"
-	"github.com/ahmetozer/gosamba/internal/transport"
 	"github.com/ahmetozer/gosamba/internal/vfs"
 )
 
@@ -637,9 +636,9 @@ func (d *Dispatcher) respondError(rw io.Writer, hdr smb2.Header, status smb2.Sta
 	d.emit(rw, sess, d.buildResponse(hdr, status, errBody))
 }
 
-// buildResponse encodes one sync response into a fresh buffer that reserves
-// transport.FrameHeaderSize bytes of NBSS headroom at the front, so a response
-// that ends up alone in its frame goes on the wire without being copied again.
+// buildResponse encodes one sync response into a buffer from newResponseBuffer,
+// so a response that ends up alone in its frame goes on the wire without being
+// copied again.
 //
 // It deliberately does not sign. A member of a compounded response is signed
 // over its NextCommand field and its padding, and neither exists until the
@@ -656,8 +655,8 @@ func (d *Dispatcher) buildResponse(reqHdr smb2.Header, status smb2.Status, body 
 		TreeID:         reqHdr.TreeID,
 		SessionID:      reqHdr.SessionID,
 	}
-	out := make([]byte, transport.FrameHeaderSize+smb2.HeaderSize+len(body))
-	msg := out[transport.FrameHeaderSize:]
+	out := newResponseBuffer(smb2.HeaderSize + len(body))
+	msg := out[responseHeadroom:]
 	_ = smb2.EncodeHeader(msg[:smb2.HeaderSize], respHdr)
 	copy(msg[smb2.HeaderSize:], body)
 	return out
@@ -1840,19 +1839,18 @@ const readResponseFixed = 16
 // returns it together with the sub-slice the file data is to be pread into.
 //
 // The whole point is that this is a single allocation covering every layer:
-// NBSS header, SMB2 header, READ body and payload. The payload is never copied
-// — the pread lands on its final resting place on the wire. Building the
+// NBSS header, transform header, SMB2 header, READ body and payload. The
+// payload is never copied — the pread lands on its final resting place on the
+// wire, and encryption happens right there. Building the
 // response the obvious way instead (read into a buffer, encode the body into a
 // second, prepend the header into a third, frame into a fourth) cost four
 // allocations and three payload-sized copies per response.
 //
-// The NBSS header is always reserved, even when the response will be
-// encrypted: the emit path slices the headroom off before handing the message
-// to smb3.EncryptTransform, so the four bytes never reach the AEAD, and
-// reserving them unconditionally keeps every response buffer the same shape.
+// The room for the headers is always the same, encrypted or not (see
+// newResponseBuffer), which keeps every response buffer the same shape.
 func (d *Dispatcher) newReadResponseFrame(sess *Session, n int) (buf, data []byte, prefix int) {
-	prefix = transport.FrameHeaderSize
-	buf = make([]byte, prefix+smb2.HeaderSize+readResponseFixed+n)
+	prefix = responseHeadroom
+	buf = newResponseBuffer(smb2.HeaderSize + readResponseFixed + n)
 	return buf, buf[prefix+smb2.HeaderSize+readResponseFixed:], prefix
 }
 
@@ -3862,8 +3860,8 @@ func (d *Dispatcher) sendAsync(rw io.Writer, reqHdr smb2.Header, sess *Session, 
 		MessageID:      reqHdr.MessageID,
 		SessionID:      reqHdr.SessionID,
 	}
-	out := make([]byte, transport.FrameHeaderSize+smb2.HeaderSize+len(body))
-	msg := out[transport.FrameHeaderSize:]
+	out := newResponseBuffer(smb2.HeaderSize + len(body))
+	msg := out[responseHeadroom:]
 	_ = smb2.EncodeAsyncHeader(msg[:smb2.HeaderSize], respHdr, asyncID)
 	copy(msg[smb2.HeaderSize:], body)
 	// An async response never joins a compounded reply: the interim
