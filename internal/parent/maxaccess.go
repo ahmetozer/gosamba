@@ -121,22 +121,14 @@ func narrowAccessMask(ceiling uint32, readable, writable, executable bool) uint3
 // maximalAccess reports the access mask for path: the share ceiling narrowed to
 // the POSIX permissions the object really grants.
 //
-// The identity tested is the one this PROCESS runs as, which is the identity
-// every filesystem operation on this connection will actually use:
-//
-//   - with the per-user privilege-drop worker enabled, the worker re-execs and
-//     permanently drops (real == effective == saved) to the authenticated
-//     user's uid/gid before serving any request, so the process identity IS the
-//     SMB user;
-//   - without it (not root, or the feature off) every user's I/O runs as the
-//     single server identity anyway.
-//
-// Either way "will a READ/WRITE this handle actually succeed?" is exactly
-// "does the current process have that permission?", which is what
+// The identity tested is the one the calling thread acts as: the session's system
+// user if there is one (see identity.go and RunWorker), else the server itself.
+// It is the identity that every operation on the handle will use, so "will a
+// READ/WRITE this handle actually succeed?" is exactly what
 // faccessat(AT_EACCESS) answers — including ACLs, read-only mounts (EROFS) and
 // immutable flags, none of which a hand-rolled st_mode/uid/gid comparison would
-// see. Real and effective ids are always equal here (the drop sets all three),
-// so AT_EACCESS and the plain real-id check agree.
+// see. AT_EACCESS is essential: a thread that acts as a user keeps root's real
+// id, which the plain check looks at.
 //
 // The one place this is permissive is a server still running as root: root
 // passes W_OK on a mode 0444 file, and the mask says so. That is the truth —
@@ -153,7 +145,7 @@ func maximalAccess(path string, shareReadOnly bool) uint32 {
 		pathPermits(path, unix.X_OK))
 }
 
-// pathPermits reports whether the current process may access path in the given
+// pathPermits reports whether the calling thread may access path in the given
 // mode (unix.R_OK / W_OK / X_OK).
 //
 // Only a definite "no" from the kernel clears a right. Any other failure
