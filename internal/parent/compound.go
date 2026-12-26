@@ -120,6 +120,7 @@ func (d *Dispatcher) sendCompound(rw io.Writer, msgs []pendingMsg) {
 			next = uint32(n)
 		}
 		binary.LittleEndian.PutUint32(msg[smb2.NextCommandOffset:], next)
+		d.settleCredits(msg)
 		if !encrypt {
 			d.signResponse(sess, msg)
 		}
@@ -147,6 +148,7 @@ func compoundMemberLen(buf []byte, last bool) int {
 // buf carries transport.FrameHeaderSize bytes of NBSS headroom at the front.
 func (d *Dispatcher) sealAndSend(rw io.Writer, sess *Session, buf []byte, encrypt bool) error {
 	msg := buf[transport.FrameHeaderSize:]
+	d.settleCredits(msg)
 	if encrypt {
 		return d.sendEncrypted(rw, sess, msg)
 	}

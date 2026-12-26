@@ -44,6 +44,9 @@ type Connection struct {
 	// connection so the keys die with it; see copychunk.go.
 	resumeKeys resumeKeyTable
 
+	// window holds the message ids the client may use; see messageWindow.
+	window messageWindow
+
 	// sharingWaits counts the CREATEs this connection currently has parked on
 	// another handle's deny mode. A parked CREATE holds one of the connection's
 	// bounded worker-pool slots (see connPool.submit, which stops reading
@@ -85,12 +88,14 @@ func Negotiate(rw io.ReadWriter, opts NegotiatorOptions, log *slog.Logger) (*Con
 	if err != nil {
 		return nil, fmt.Errorf("read negotiate frame: %w", err)
 	}
+	upgraded := false
 	if len(frame) >= 4 && frame[0] == 0xFF && frame[1] == 'S' && frame[2] == 'M' && frame[3] == 'B' {
 		// SMB1 multi-protocol NEGOTIATE.
 		log.Info("smb1 multi-protocol negotiate; upgrading to SMB2")
 		if err := writeMultiProtocolUpgradeResponse(rw, opts); err != nil {
 			return nil, fmt.Errorf("write smb2 upgrade response: %w", err)
 		}
+		upgraded = true
 		// The client's next frame will be a real SMB2 NEGOTIATE.
 		frame, err = transport.ReadFrameGrowing(rw, maxLoginFrame)
 		if err != nil {
@@ -195,10 +200,16 @@ func Negotiate(rw io.ReadWriter, opts NegotiatorOptions, log *slog.Logger) (*Con
 		return nil, fmt.Errorf("encode negotiate response: %w", err)
 	}
 
+	conn.window.start(hdr.MessageID)
+	if upgraded && hdr.MessageID == 0 {
+		// The response to the SMB1 request granted id 1 for this request. A
+		// client that sends it with id 0 still has that credit.
+		conn.window.grant(1)
+	}
 	respHdr := smb2.Header{
 		CreditCharge:   1,
 		Command:        smb2.CommandNegotiate,
-		CreditResponse: grantCredits(hdr.CreditCharge, hdr.CreditResponse),
+		CreditResponse: conn.grantFor(hdr),
 		Flags:          smb2.FlagServerToRedir,
 		MessageID:      hdr.MessageID,
 	}

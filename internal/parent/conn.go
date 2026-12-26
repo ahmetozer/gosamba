@@ -597,6 +597,14 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 			sess.SetGotEncrypted()
 		}
 
+		// Here, not on a worker: only this goroutine sees the frames in the
+		// order in which the client sent them.
+		if bad, err := conn.takeMessageIDs(frame); err != nil {
+			log.Warn("closing connection: "+err.Error(), "cmd", bad.Command, "msg_id", bad.MessageID,
+				"credit_charge", bad.CreditCharge, "session_id", bad.SessionID)
+			return
+		}
+
 		if frameNeedsSerialExecution(frame) {
 			// Run it here, with nothing else in flight.
 			pool.drain()

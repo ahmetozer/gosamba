@@ -1399,7 +1399,7 @@ func TestFixSessionIndex_SupersededConnectionShutsDownCleanly(t *testing.T) {
 
 	// A's next request must be told its session is gone, and A must then shut
 	// itself down — the client is owed that answer before the socket dies.
-	rcA.send(smb2.Header{Command: smb2.CommandEcho, MessageID: 99, SessionID: sessA},
+	rcA.send(smb2.Header{Command: smb2.CommandEcho, MessageID: 5, SessionID: sessA},
 		[]byte{0x04, 0x00, 0x00, 0x00})
 	if got := rcA.recvStatus(); got != smb2.StatusUserSessionDeleted {
 		t.Errorf("ECHO on a superseded session = 0x%08X, want STATUS_USER_SESSION_DELETED", uint32(got))
@@ -1474,7 +1474,7 @@ func TestFixSessionIndex_EncryptedFrameStaysInItsSession(t *testing.T) {
 			last := fmt.Sprintf("file-%d", len(tc.inner)-1)
 			for i, user := range tc.inner {
 				hdr := smb2.Header{Command: smb2.CommandCreate, CreditCharge: 1,
-					MessageID: uint64(10 + i), SessionID: ids[user], TreeID: trees[user]}
+					MessageID: rc.nextID(), SessionID: ids[user], TreeID: trees[user]}
 				if tc.related && i > 0 {
 					hdr.Flags = smb2.FlagRelatedOps
 				}
@@ -1561,6 +1561,13 @@ type rawClient struct {
 	t  *testing.T
 	c  net.Conn
 	br *bufio.Reader
+	id uint64 // last MessageId used by the methods that choose one themselves
+}
+
+// nextID returns the next MessageId, which a connection may use only once.
+func (rc *rawClient) nextID() uint64 {
+	rc.id++
+	return rc.id
 }
 
 func newRawClient(t *testing.T, c net.Conn) *rawClient {
@@ -1623,7 +1630,7 @@ func (rc *rawClient) sessionSetup(user, pw string, prev uint64) uint64 {
 	binary.LittleEndian.PutUint32(neg[12:], ntlm.NegotiateUnicode|ntlm.NegotiateNTLM|
 		ntlm.NegotiateExtendedSessionSecurity|ntlm.NegotiateAlwaysSign|ntlm.NegotiateVersion)
 
-	_, _, frame := sessionSetupFrame(neg, 1, 0)
+	_, _, frame := sessionSetupFrame(neg, rc.nextID(), 0)
 	rc.sendFrame(frame)
 	hdr, body := rc.recv()
 	if smb2.Status(hdr.Status) != smb2.StatusMoreProcessingReq {
@@ -1637,7 +1644,7 @@ func (rc *rawClient) sessionSetup(user, pw string, prev uint64) uint64 {
 	copy(leg.challenge8[:], chal[24:32])
 
 	auth := buildAuthenticate(rc.t, leg, user, "WORKGROUP", pw, true, nil)
-	_, _, frame = sessionSetupFrameWithPrev(auth.secBuf, 2, leg.sessionID, prev)
+	_, _, frame = sessionSetupFrameWithPrev(auth.secBuf, rc.nextID(), leg.sessionID, prev)
 	rc.sendFrame(frame)
 	if hdr, _ = rc.recv(); smb2.Status(hdr.Status) != smb2.StatusSuccess {
 		rc.t.Fatalf("type-3 leg status 0x%08X", hdr.Status)
@@ -1647,8 +1654,8 @@ func (rc *rawClient) sessionSetup(user, pw string, prev uint64) uint64 {
 
 func (rc *rawClient) treeConnect(sessID uint64, path string) uint32 {
 	rc.t.Helper()
-	rc.send(smb2.Header{Command: smb2.CommandTreeConnect, MessageID: 3, SessionID: sessID},
-		buildTreeConnectBody(path))
+	rc.send(smb2.Header{Command: smb2.CommandTreeConnect, MessageID: rc.nextID(), SessionID: sessID,
+		CreditResponse: 4}, buildTreeConnectBody(path))
 	hdr, _ := rc.recv()
 	if smb2.Status(hdr.Status) != smb2.StatusSuccess {
 		rc.t.Fatalf("tree-connect status 0x%08X", hdr.Status)
@@ -1658,7 +1665,7 @@ func (rc *rawClient) treeConnect(sessID uint64, path string) uint32 {
 
 func (rc *rawClient) create(sessID uint64, treeID uint32, name string) [16]byte {
 	rc.t.Helper()
-	rc.send(smb2.Header{Command: smb2.CommandCreate, MessageID: 4, SessionID: sessID, TreeID: treeID},
+	rc.send(smb2.Header{Command: smb2.CommandCreate, MessageID: rc.nextID(), SessionID: sessID, TreeID: treeID},
 		buildCreateBodyShare(name, smb2.CreateDispositionOpenIf, 0,
 			smb2.AccessGenericRead|smb2.AccessGenericWrite, 0, nil))
 	hdr, body := rc.recv()
