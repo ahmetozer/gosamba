@@ -388,10 +388,13 @@ func TestFixRename_ReplacedFile(t *testing.T) {
 	if got := binary.LittleEndian.Uint64(c.mustQuery(t, sess, a, smb2.FileStandardInformation)[8:]); got != 5 {
 		t.Errorf("size = %d, want that of the replaced file, 5", got)
 	}
-	c.writeAt(t, sess, tag, "wrong")
-	if st := c.closeOpen(t, sess, tag); st != smb2.StatusObjectNameNotFound {
-		t.Errorf("CLOSE of a stream of the replaced file = %#x, want OBJECT_NAME_NOT_FOUND", uint32(st))
+	var out bytes.Buffer
+	c.hs.disp.handleWrite(&out, smb2.Header{Command: smb2.CommandWrite, SessionID: sess.ID},
+		buildWriteBody(tag.FileID, 0, []byte("wrong")), sess)
+	if st := frameStatus(t, &out); st != smb2.StatusObjectNameNotFound {
+		t.Errorf("WRITE to a stream of the replaced file = %#x, want OBJECT_NAME_NOT_FOUND", uint32(st))
 	}
+	c.mustClose(t, sess, tag)
 	c.mustClose(t, sess, a)
 	if data, err := os.ReadFile(loser); string(data) != "winner" {
 		t.Errorf("the file that took the name holds %q, %v", data, err)

@@ -531,6 +531,7 @@ func TestFileOps_StatusFromErrno(t *testing.T) {
 		{syscall.ENOSPC, smb2.StatusDiskFull},
 		{syscall.EDQUOT, smb2.StatusDiskFull},
 		{syscall.EFBIG, smb2.StatusDiskFull},
+		{syscall.E2BIG, smb2.StatusDiskFull},
 		{syscall.ENOTEMPTY, smb2.StatusDirectoryNotEmpty},
 		{syscall.EISDIR, smb2.StatusFileIsADirectory},
 		{syscall.ENOTDIR, smb2.StatusNotADirectory},
@@ -726,8 +727,8 @@ func TestFileOps_StreamAFPInfoAlwaysOpenable(t *testing.T) {
 }
 
 // TestFileOps_StreamEndOfFileCapped proves SET_INFO FileEndOfFileInformation
-// on a stream honours the same 64 MiB cap the stream WRITE path applies. The
-// size is client-chosen and drives a make() on an in-memory buffer, so an
+// on a stream honours the same cap the stream WRITE path applies. The
+// size is client-chosen and drives a make(), so an
 // unbounded value is an allocation bomb.
 func TestFileOps_StreamEndOfFileCapped(t *testing.T) {
 	shareDir := t.TempDir()
@@ -752,8 +753,8 @@ func TestFileOps_StreamEndOfFileCapped(t *testing.T) {
 		if got := frameStatus(t, &buf); got != smb2.StatusDiskFull {
 			t.Fatalf("stream EOF %d status = %#x, want DISK_FULL", size, uint32(got))
 		}
-		if len(open.streamBuf) != 0 {
-			t.Fatalf("stream buffer grew to %d bytes for a rejected EOF of %d", len(open.streamBuf), size)
+		if n, err := open.streamSize(); n != 0 || err != nil {
+			t.Fatalf("stream has %d bytes (%v) after a rejected EOF of %d", n, err, size)
 		}
 	}
 
@@ -766,16 +767,15 @@ func TestFileOps_StreamEndOfFileCapped(t *testing.T) {
 	if got := frameStatus(t, &buf); got != smb2.StatusSuccess {
 		t.Fatalf("in-cap stream EOF status = %#x, want SUCCESS", uint32(got))
 	}
-	if len(open.streamBuf) != 1024 {
-		t.Fatalf("stream buffer = %d bytes, want 1024", len(open.streamBuf))
+	if n, err := open.streamSize(); n != 1024 || err != nil {
+		t.Fatalf("stream has %d bytes (%v), want 1024", n, err)
 	}
 }
 
-// TestFileOps_StreamFlushFailureIsReported proves a failed setxattr at CLOSE
-// is surfaced. It is the only point at which stream bytes reach disk, so
-// swallowing the error loses everything the client wrote while CLOSE still
-// claims SUCCESS.
-func TestFileOps_StreamFlushFailureIsReported(t *testing.T) {
+// TestFileOps_StreamWriteFailureIsReported proves that a WRITE which cannot be
+// stored fails. It is the only point at which stream bytes reach disk, so
+// swallowing the error loses what the client wrote.
+func TestFileOps_StreamWriteFailureIsReported(t *testing.T) {
 	shareDir := t.TempDir()
 	base := filepath.Join(shareDir, "doc.txt")
 	if err := os.WriteFile(base, []byte("body"), 0644); err != nil {
@@ -788,7 +788,7 @@ func TestFileOps_StreamFlushFailureIsReported(t *testing.T) {
 
 	var buf bytes.Buffer
 	d.handleCreateNamedStream(&buf, smb2.Header{Command: smb2.CommandCreate}, sess, tree,
-		smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}, "doc.txt", "s")
+		smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}, "doc.txt", "s")
 	if got := frameStatus(t, &buf); got != smb2.StatusSuccess {
 		t.Fatalf("stream CREATE = %#x, want SUCCESS", uint32(got))
 	}
@@ -796,20 +796,14 @@ func TestFileOps_StreamFlushFailureIsReported(t *testing.T) {
 	if open == nil {
 		t.Fatal("stream open not registered")
 	}
-	buf.Reset()
-	d.handleWrite(&buf, smb2.Header{Command: smb2.CommandWrite},
-		buildWriteBody(open.FileID, 0, []byte("payload")), sess)
-
-	// The base file vanishes before CLOSE, so the flush cannot land.
 	if err := os.Remove(base); err != nil {
 		t.Fatal(err)
 	}
 	buf.Reset()
-	d.handleClose(&buf, smb2.Header{Command: smb2.CommandClose}, buildCloseBody(open.FileID), sess)
-	if got := frameStatus(t, &buf); got == smb2.StatusSuccess {
-		t.Fatal("CLOSE reported SUCCESS after the stream flush failed; the client's data was lost silently")
-	} else if got != smb2.StatusObjectNameNotFound {
-		t.Fatalf("CLOSE status = %#x, want OBJECT_NAME_NOT_FOUND", uint32(got))
+	d.handleWrite(&buf, smb2.Header{Command: smb2.CommandWrite},
+		buildWriteBody(open.FileID, 0, []byte("payload")), sess)
+	if got := frameStatus(t, &buf); got != smb2.StatusObjectNameNotFound {
+		t.Fatalf("WRITE status = %#x, want OBJECT_NAME_NOT_FOUND", uint32(got))
 	}
 }
 

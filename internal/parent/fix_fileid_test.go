@@ -233,7 +233,7 @@ func TestFileID_StreamHandleUsesBaseFileInode(t *testing.T) {
 	if err := os.WriteFile(base, []byte("body"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	open := &Open{Path: base, IsStream: true, StreamName: "mystream", streamBuf: []byte("meta")}
+	open := &Open{Path: base, IsStream: true, StreamName: "mystream"}
 
 	info, _ := openFileInfo(open)
 	if _, ok := info.(streamFileInfo); !ok {

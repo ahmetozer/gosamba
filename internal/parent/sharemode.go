@@ -219,7 +219,7 @@ func shareKeyForPath(path string) (fileKey, bool) {
 //     this check exists for (SQLite side files, Office lock files) is a
 //     directory. Honouring a directory deny mode would risk serialising
 //     ordinary browsing, which is a far more visible breakage than the bug.
-//   - Named streams. These are synthetic in-memory buffers backed by an xattr
+//   - Named streams. These are kept in an xattr
 //     on the base file (see stream.go); they have no descriptor of their own,
 //     so they would have to be keyed by the BASE file's inode. macOS opens
 //     com.apple.metadata / AFP_AfpInfo / resource-fork streams on almost every

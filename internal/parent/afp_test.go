@@ -30,11 +30,12 @@ func TestStream_AFPInfoSynthesizedWhenEmpty(t *testing.T) {
 	if open == nil {
 		t.Fatal("AFP_AfpInfo open not registered")
 	}
-	if len(open.streamBuf) != 60 {
-		t.Fatalf("AFP_AfpInfo streamBuf len = %d, want 60", len(open.streamBuf))
+	blob := readAll(t, d, sess, open.FileID, 100)
+	if len(blob) != 60 {
+		t.Fatalf("AFP_AfpInfo len = %d, want 60", len(blob))
 	}
-	if string(open.streamBuf[:3]) != "AFP" {
-		t.Fatalf("AFP_AfpInfo magic = %q, want \"AFP\"", open.streamBuf[:3])
+	if string(blob[:3]) != "AFP" {
+		t.Fatalf("AFP_AfpInfo magic = %q, want \"AFP\"", blob[:3])
 	}
 
 	// Close after a read-only open: must NOT create the xattr on disk.

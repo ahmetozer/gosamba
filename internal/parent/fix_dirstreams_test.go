@@ -115,8 +115,8 @@ func TestDirStream_WriteReadRoundTrip(t *testing.T) {
 	if open2 == nil {
 		t.Fatal("reopened directory stream not registered")
 	}
-	if !bytes.Equal(open2.streamBuf, payload) {
-		t.Fatalf("reopened directory streamBuf = %q, want %q", open2.streamBuf, payload)
+	if got := readAll(t, d, sess, open2.FileID, 100); !bytes.Equal(got, payload) {
+		t.Fatalf("reopened directory stream = %q, want %q", got, payload)
 	}
 
 	// The directory itself is untouched by all of this.
@@ -293,14 +293,12 @@ func TestDirStream_AFPInfoSynthesizedOnDir(t *testing.T) {
 	if open == nil {
 		t.Fatal("AFP_AfpInfo directory stream not registered")
 	}
-	if len(open.streamBuf) != afpInfoSize {
-		t.Fatalf("AFP_AfpInfo blob = %d bytes, want %d", len(open.streamBuf), afpInfoSize)
+	blob := readAll(t, d, sess, open.FileID, 100)
+	if len(blob) != afpInfoSize {
+		t.Fatalf("AFP_AfpInfo blob = %d bytes, want %d", len(blob), afpInfoSize)
 	}
-	if !bytes.Equal(open.streamBuf[:8], []byte{'A', 'F', 'P', 0, 0, 0, 1, 0}) {
-		t.Fatalf("AFP_AfpInfo header = %x, want signature+version", open.streamBuf[:8])
-	}
-	if !open.streamSynthetic {
-		t.Fatal("fabricated AFP_AfpInfo must be flagged synthetic so a read-only open doesn't persist it")
+	if !bytes.Equal(blob[:8], []byte{'A', 'F', 'P', 0, 0, 0, 1, 0}) {
+		t.Fatalf("AFP_AfpInfo header = %x, want signature+version", blob[:8])
 	}
 
 	// A read-only open must not litter the directory with a metadata xattr.

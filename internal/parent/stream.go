@@ -7,14 +7,18 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/ahmetozer/gosamba/internal/smb2"
 	"github.com/ahmetozer/gosamba/internal/vfs"
 )
 
 // streamFileInfo is the os.FileInfo we return for a synthetic named-stream Open.
-// Size reflects the in-memory stream buffer; everything else is constant.
+// Size is that of the stored stream; everything else is constant.
 type streamFileInfo struct {
 	name string
 	size int64
@@ -47,6 +51,127 @@ func synthAFPInfo() []byte {
 	return b
 }
 
+// A named stream is kept in an extended attribute of its file and nowhere else.
+// READ and WRITE on a stream handle go to the attribute at once, so what a client
+// was told is written survives any end of the handle, every handle sees what the
+// others wrote, and an open handle costs no memory for the contents.
+
+// streamLocks make the read and the write of a change to a stream one step. They
+// are chosen by inode number and also bound how many streams the server has in
+// memory at a time. Each is held for a few system calls and nothing else is locked
+// under it.
+var streamLocks [64]sync.Mutex
+
+// withStream runs fn like withPath, and alone among those that use this stream.
+func (o *Open) withStream(fn func(path string) error) error {
+	return o.withPath(func(path string, info os.FileInfo) error {
+		_, ino := unixModeAndInode(info)
+		mu := &streamLocks[ino%uint64(len(streamLocks))]
+		mu.Lock()
+		defer mu.Unlock()
+		return fn(path)
+	})
+}
+
+// streamContents returns what a client sees in a stream. A filesystem without
+// extended attributes has only empty ones.
+func streamContents(path, stream string) ([]byte, error) {
+	data, err := readStreamXattr(path, stream)
+	if err != nil && !errors.Is(err, errXattrUnsupported) {
+		return nil, err
+	}
+	return validStream(stream, data), nil
+}
+
+// validStream returns data, or an empty blob if data is too short for the stream
+// AFP_AfpInfo. macOS reads that stream during a copy, and Finder gives up before
+// it writes the file's data if there is no valid blob. A read does not store the
+// blob, so that it does not litter the file with metadata.
+func validStream(stream string, data []byte) []byte {
+	if isAFPInfoStream(stream) && len(data) < afpInfoSize {
+		return synthAFPInfo()
+	}
+	return data
+}
+
+// streamSize is the length of streamContents.
+func (o *Open) streamSize() (size int, err error) {
+	err = o.withPath(func(path string, _ os.FileInfo) error {
+		var err error
+		if size, err = streamXattrSize(path, o.StreamName); errors.Is(err, errXattrUnsupported) {
+			return nil
+		}
+		return err
+	})
+	if isAFPInfoStream(o.StreamName) {
+		size = max(size, afpInfoSize)
+	}
+	return size, err
+}
+
+// readStreamAt returns a copy of at most length bytes from offset, or io.EOF.
+func (o *Open) readStreamAt(offset uint64, length uint32) (part []byte, err error) {
+	err = o.withStream(func(path string) error {
+		data, err := streamContents(path, o.StreamName)
+		if err != nil {
+			return err
+		}
+		// Compare before narrowing to int: a wire offset past 2^63 would become
+		// negative.
+		if offset >= uint64(len(data)) {
+			return io.EOF
+		}
+		data = data[offset:]
+		part = append(part, data[:min(uint64(length), uint64(len(data)))]...)
+		return nil
+	})
+	return part, err
+}
+
+// writeStreamAt stores data at offset. The caller has checked maxStreamSize.
+func (o *Open) writeStreamAt(data []byte, offset int) error {
+	return o.changeStream(func(old []byte) []byte {
+		old = resizeStream(old, max(len(old), offset+len(data)))
+		copy(old[offset:], data)
+		return old
+	})
+}
+
+// changeStream stores what change makes of the stream's contents. A filesystem
+// without extended attributes drops them without an error, because Finder would
+// not copy a file to it at all otherwise.
+func (o *Open) changeStream(change func([]byte) []byte) error {
+	return o.withStream(func(path string) error {
+		data, err := streamContents(path, o.StreamName)
+		if err != nil {
+			return err
+		}
+		err = writeStreamXattr(path, o.StreamName, validStream(o.StreamName, change(data)))
+		if errors.Is(err, errXattrUnsupported) {
+			return nil
+		}
+		return err
+	})
+}
+
+// resizeStream cuts data to size or fills it up with zeros.
+func resizeStream(data []byte, size int) []byte {
+	if size <= len(data) {
+		return data[:size]
+	}
+	return append(data, make([]byte, size-len(data))...)
+}
+
+// openStreamBase opens the file or directory that the stream belongs to, to sync
+// it. O_NONBLOCK is for a FIFO, which must not hold up the name lock.
+func (o *Open) openStreamBase() (f *os.File, err error) {
+	err = o.withPath(func(path string, _ os.FileInfo) error {
+		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		return err
+	})
+	return f, err
+}
+
 // splitStreamName parses an SMB CREATE name that may carry NTFS alternate-
 // data-stream syntax `path[:streamname[:type]]` and returns the base path,
 // the stream name (empty for the default $DATA stream), and ok=false if the
@@ -76,9 +201,8 @@ func splitStreamName(name string) (base, stream string, ok bool) {
 
 // handleCreateNamedStream services a CREATE on `path:streamname[:$DATA]`. The
 // base file must exist; stream contents are persisted as a Linux user xattr
-// (user.gosamba.ads.<stream>) so they survive across handles. READ/WRITE/
-// SET_INFO operate on an in-memory streamBuf seeded here from the xattr; the
-// buffer is flushed back to the xattr (or removed on DeleteOnClose) at CLOSE.
+// (user.gosamba.ads.<stream>), which READ/WRITE/SET_INFO use directly. A new
+// stream is created, and a replaced one emptied, before the response.
 func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, sess *Session, tree *Tree, req smb2.CreateRequest, baseName, streamName string) bool {
 	// Named-stream writes are mutations; deny them on read-only shares.
 	// Reads of existing streams on a read-only share are allowed: a plain
@@ -136,8 +260,7 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 	case errors.Is(existErr, errXattrUnsupported):
 		// The filesystem cannot store streams at all (FAT/exFAT, some network
 		// mounts). Reporting NOT_FOUND for every open would break clients that
-		// merely probe; stay permissive, exactly as before, and let CLOSE drop
-		// the data.
+		// merely probe; stay permissive and drop what they write.
 		exists = true
 	case existErr != nil:
 		d.Log.Warn("stream existence check failed", "path", osPath, "stream", streamName, "err", existErr)
@@ -145,7 +268,7 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 		return true
 	}
 	// AFP_AfpInfo is always presented: macOS reads it during a copy and aborts
-	// the copy on a failed/empty read, so we synthesize a valid blob below
+	// the copy on a failed/empty read, so validStream makes up a valid blob
 	// rather than reporting the stream missing.
 	if isAFPInfoStream(streamName) {
 		exists = true
@@ -210,47 +333,40 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 		}
 	}()
 	open.nameBirth, _ = birthTime(osPath)
-	// Load any previously persisted stream content so READ returns it. A stream
-	// that was never written (or a filesystem without xattr support) yields an
-	// empty buffer; writes still accumulate and get flushed at CLOSE.
-	if buf, rerr := readStreamXattr(osPath, streamName); rerr == nil {
-		open.streamBuf = buf
-	} else if !errors.Is(rerr, errXattrUnsupported) {
-		d.Log.Warn("stream xattr read failed", "path", osPath, "stream", streamName, "err", rerr)
+	switch {
+	case truncatesStream(req.CreateDisposition):
+		err = open.changeStream(func([]byte) []byte { return nil })
+	case createAction == smb2.CreateActionCreated:
+		err = open.withStream(func(path string) error { return createStreamXattr(path, streamName) })
+		if errors.Is(err, unix.EEXIST) && req.CreateDisposition == smb2.CreateDispositionOpenIf {
+			// Another handle was faster, and may have written to it by now.
+			createAction, err = smb2.CreateActionOpened, nil
+		}
 	}
-	// A truncating disposition must start the stream empty. Without this a
-	// short write over a longer existing stream leaves the old tail behind:
-	// the buffer is loaded from the xattr, the write overwrites only its
-	// prefix, and CLOSE flushes prefix+stale-tail back. Do this after the
-	// load (which would otherwise re-populate it) and before the AFP_AfpInfo
-	// fabrication, so a superseded AFP stream still gets a valid 60-byte blob.
-	if truncatesStream(req.CreateDisposition) {
-		open.streamBuf = nil
-		open.streamWritten = true
+	size := 0
+	if err == nil {
+		size, err = open.streamSize()
 	}
-	// Apple's AFP_AfpInfo metadata stream must always present a valid 60-byte
-	// blob. macOS reads it during a copy; returning 0 bytes makes Finder abort
-	// before writing the file data. Fabricate one when nothing is stored yet —
-	// flagged synthetic so a read-only open doesn't persist a spurious xattr.
-	if isAFPInfoStream(streamName) && len(open.streamBuf) < afpInfoSize {
-		open.streamBuf = synthAFPInfo()
-		open.streamSynthetic = true
+	if err != nil {
+		d.Log.Warn("stream open failed", "path", osPath, "stream", streamName, "err", err)
+		d.respondError(rw, hdr, statusFromErr(err), sess)
+		return true
 	}
 	if _, err := rand.Read(open.FileID[:]); err != nil {
 		d.respondError(rw, hdr, smb2.StatusInternalError, sess)
 		return true
 	}
 	// Held from before publication until the response is built; see the
-	// equivalent comment in handleCreate. A stream handle's response is built
-	// out of open.streamBuf, which a teardown does not touch — but the handle
-	// still has to be unreachable-or-held, never reachable-and-unheld, or the
-	// rule stops being checkable.
+	// equivalent comment in handleCreate. A stream handle's response uses
+	// nothing that a teardown touches — but the handle still has to be
+	// unreachable-or-held, never reachable-and-unheld, or the rule stops being
+	// checkable.
 	open.mu.Lock()
 	defer open.mu.Unlock()
 	if !sess.AddOpen(open) {
-		// Torn down under this CREATE. A stream handle is an in-memory buffer
-		// with no descriptor and no share-mode reservation (shareModeApplies
-		// excludes streams), so nothing has to be given back.
+		// Torn down under this CREATE. A stream handle comes with no
+		// descriptor and no share-mode reservation (shareModeApplies excludes
+		// streams), so nothing has to be given back.
 		d.respondError(rw, hdr, smb2.StatusUserSessionDeleted, sess)
 		return true
 	}
@@ -266,8 +382,8 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 		LastWriteTime:  now,
 		ChangeTime:     now,
 		FileAttributes: smb2.FileAttrNormal,
-		AllocationSize: uint64(len(open.streamBuf)),
-		EndOfFile:      uint64(len(open.streamBuf)),
+		AllocationSize: uint64(size),
+		EndOfFile:      uint64(size),
 		FileID:         open.FileID,
 		// Named-stream handles have no inode of their own, so pass a zero
 		// disk-file-id: buildCreateResponseContexts then omits QFid entirely

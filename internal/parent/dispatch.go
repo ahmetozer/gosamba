@@ -581,19 +581,17 @@ func (d *Dispatcher) Dispatch(rw io.ReadWriter, hdr smb2.Header, body, frame []b
 //
 // Until this connection served frames in parallel a handle could only be
 // touched by one request at a time, and its mutable state — the directory
-// enumeration cursor, a named stream's in-memory buffer, a pipe's queued
-// DCE/RPC response, the delete-on-close flag — was written with no lock at
-// all. Taking the handle's lock in the dispatcher restores exactly that
-// ordering for two requests on one handle while leaving requests on different
-// handles fully parallel, and does it in one place rather than in every
-// handler.
+// enumeration cursor, a pipe's queued DCE/RPC response, the delete-on-close
+// flag — was written with no lock at all. Taking the handle's lock in the
+// dispatcher restores exactly that ordering for two requests on one handle
+// while leaving requests on different handles fully parallel, and does it in
+// one place rather than in every handler.
 //
 // READ and WRITE on an ordinary file handle take the lock shared: they
 // pread/pwrite at an explicit offset and touch no field of the Open, and they
 // are what a client pipelines hardest, so serializing them would give back
 // most of what running frames in parallel just won. A pipe or stream handle is
-// served out of those mutable buffers instead of a descriptor, so it is
-// excluded from the shared case.
+// not served out of a descriptor, so it is excluded from the shared case.
 //
 // The shared/exclusive decision is made from IsDir, IsPipe and IsStream alone,
 // never from open.File. Those three are set once when the handle is created and
@@ -1697,7 +1695,9 @@ func statusFromErr(err error) smb2.Status {
 	switch {
 	// ENOSPC/EDQUOT/EFBIG all mean "the write cannot be stored". Reporting
 	// DISK_FULL lets the client tell the user why instead of retrying.
-	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT), errors.Is(err, syscall.EFBIG):
+	// E2BIG: the system stores no extended attribute, and so no stream, that large.
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT), errors.Is(err, syscall.EFBIG),
+		errors.Is(err, syscall.E2BIG):
 		return smb2.StatusDiskFull
 	case errors.Is(err, syscall.ENOTEMPTY):
 		return smb2.StatusDirectoryNotEmpty
@@ -1774,18 +1774,16 @@ func (d *Dispatcher) handleRead(rw io.ReadWriter, hdr smb2.Header, body []byte, 
 		return true
 	}
 	if open.IsStream {
-		// Compare in uint64 before narrowing to int: a wire offset past 2^63
-		// would otherwise become negative and panic the streamBuf slice.
-		if req.Offset >= uint64(len(open.streamBuf)) {
+		data, err := open.readStreamAt(req.Offset, req.Length)
+		switch {
+		case err == io.EOF:
 			d.respondError(rw, hdr, smb2.StatusEndOfFile, sess)
-			return true
+		case err != nil:
+			d.Log.Warn("stream read failed", "path", open.path(), "stream", open.StreamName, "err", err)
+			d.respondError(rw, hdr, statusFromErr(err), sess)
+		default:
+			d.respondSuccess(rw, hdr, sess, smb2.EncodeReadResponse(smb2.ReadResponse{Data: data}))
 		}
-		off := int(req.Offset)
-		end := off + int(req.Length)
-		if end > len(open.streamBuf) || end < off {
-			end = len(open.streamBuf)
-		}
-		d.respondSuccess(rw, hdr, sess, smb2.EncodeReadResponse(smb2.ReadResponse{Data: open.streamBuf[off:end]}))
 		return true
 	}
 	if open.File == nil {
@@ -1964,25 +1962,19 @@ func (d *Dispatcher) handleWrite(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		return true
 	}
 	if open.IsStream {
-		// Streams are held wholly in memory and persisted as an xattr, so a
-		// huge offset is both meaningless and dangerous: int(req.Offset) on a
-		// >2^63 value goes negative (panicking the slice), and a large offset
-		// would drive an unbounded make([]byte, end). Reject anything past the
-		// stream size cap before touching the buffer.
+		// A stream is changed as a whole, so a huge offset would drive an
+		// unbounded make(), and int() of one past 2^63 goes negative. Reject
+		// anything past the stream size cap first.
 		if req.Offset > maxStreamSize || uint64(len(req.Data)) > maxStreamSize ||
 			req.Offset+uint64(len(req.Data)) > maxStreamSize {
 			d.respondError(rw, hdr, smb2.StatusDiskFull, sess)
 			return true
 		}
-		off := int(req.Offset)
-		end := off + len(req.Data)
-		if end > len(open.streamBuf) {
-			grown := make([]byte, end)
-			copy(grown, open.streamBuf)
-			open.streamBuf = grown
+		if err := open.writeStreamAt(req.Data, int(req.Offset)); err != nil {
+			d.Log.Warn("stream write failed", "path", open.path(), "stream", open.StreamName, "err", err)
+			d.respondError(rw, hdr, statusFromErr(err), sess)
+			return true
 		}
-		copy(open.streamBuf[off:end], req.Data)
-		open.streamWritten = true
 		d.respondSuccess(rw, hdr, sess, smb2.EncodeWriteResponse(smb2.WriteResponse{Count: uint32(len(req.Data))}))
 		return true
 	}
@@ -2033,14 +2025,21 @@ func (d *Dispatcher) handleFlush(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		d.respondError(rw, hdr, smb2.StatusInvalidParameter, sess)
 		return true
 	}
-	if open.File != nil {
+	file := open.File
+	if open.IsStream {
+		if file, err = open.openStreamBase(); err == nil {
+			defer file.Close()
+		}
+	}
+	if file != nil {
+		err = syncFile(file)
+	}
+	if err != nil {
 		// A client that is told SUCCESS drops its own copy of the data, so a
 		// failed sync has to reach it.
-		if err := syncFile(open.File); err != nil {
-			d.Log.Warn("flush failed", "path", open.path(), "err", err)
-			d.respondError(rw, hdr, statusFromErr(err), sess)
-			return true
-		}
+		d.Log.Warn("flush failed", "path", open.path(), "err", err)
+		d.respondError(rw, hdr, statusFromErr(err), sess)
+		return true
 	}
 	d.respondSuccess(rw, hdr, sess, smb2.EncodeFlushResponse())
 	return true
@@ -2076,14 +2075,13 @@ func (d *Dispatcher) handleSetInfo(rw io.ReadWriter, hdr smb2.Header, body []byt
 		return true
 	}
 	if open.IsStream {
-		// Honor EOF (resize the in-memory buffer) and Disposition (delete-on-
-		// close → remove the backing xattr at CLOSE). Rename/EA/Basic on a
-		// stream are accepted silently.
+		// Honor EOF (resize the stream) and Disposition (delete-on-close →
+		// remove the backing xattr at CLOSE). Rename/EA/Basic on a stream are
+		// accepted silently.
 		switch {
 		case req.InfoType == smb2.InfoTypeFile && req.FileInfoClass == smb2.FileEndOfFileInformation && len(req.Buffer) >= 8:
-			// The size is client-chosen and drives a make() on an in-memory
-			// buffer, so it needs exactly the cap the stream WRITE path
-			// already applies — otherwise one SET_INFO makes the server
+			// The size is client-chosen and drives a make(), so it needs
+			// exactly the cap the stream WRITE path already applies — otherwise one SET_INFO makes the server
 			// allocate terabytes. Compare as uint64 first: int() of a value
 			// past 2^63 goes negative and would slip through as "truncate".
 			wire := binary.LittleEndian.Uint64(req.Buffer[0:])
@@ -2091,16 +2089,11 @@ func (d *Dispatcher) handleSetInfo(rw io.ReadWriter, hdr smb2.Header, body []byt
 				d.respondError(rw, hdr, smb2.StatusDiskFull, sess)
 				return true
 			}
-			size := int(wire)
-			switch {
-			case size <= 0:
-				open.streamBuf = nil
-			case size <= len(open.streamBuf):
-				open.streamBuf = open.streamBuf[:size]
-			default:
-				grown := make([]byte, size)
-				copy(grown, open.streamBuf)
-				open.streamBuf = grown
+			err := open.changeStream(func(old []byte) []byte { return resizeStream(old, int(wire)) })
+			if err != nil {
+				d.Log.Warn("stream resize failed", "path", open.path(), "stream", open.StreamName, "err", err)
+				d.respondError(rw, hdr, statusFromErr(err), sess)
+				return true
 			}
 		case req.InfoType == smb2.InfoTypeFile && req.FileInfoClass == smb2.FileDispositionInformation && len(req.Buffer) >= 1:
 			open.DeleteOnClose = req.Buffer[0] != 0
@@ -2356,9 +2349,8 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		return true
 	}
 	if open.IsStream {
-		// Persist the stream buffer to its backing xattr, or remove it on
-		// delete-on-close. A zero-length buffer still writes an (empty) xattr so
-		// the stream "exists". ENOTSUP (no xattr support) is tolerated silently.
+		// WRITE and SET_INFO have stored everything already, so all that is left
+		// is to answer for delete-on-close.
 		//
 		// This branch always returns, which is what keeps delete-on-close of a
 		// stream from ever reaching the unlink below: deleting
@@ -2373,40 +2365,21 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 				d.respondError(rw, hdr, statusFromErr(deleteErr), sess)
 				return true
 			}
-		} else if open.streamSynthetic && !open.streamWritten {
-			// A fabricated blob (e.g. empty AFP_AfpInfo) the client only read —
-			// don't persist it, so we don't litter the file with metadata xattrs.
-		} else if err := open.withPath(func(path string, _ os.FileInfo) error {
-			return writeStreamXattr(path, open.StreamName, open.streamBuf)
-		}); err != nil && !errors.Is(err, errXattrUnsupported) {
-			// This is the only point at which stream bytes reach disk, so a
-			// swallowed error here loses everything the client wrote while
-			// CLOSE still reports SUCCESS. Every failure must be surfaced.
-			//
-			// Linux user.* xattrs are size-limited (~64 KiB on ext4). A resource
-			// fork larger than that yields E2BIG — map to STATUS_DISK_FULL,
-			// which is the closest "your data did not fit" status.
-			d.Log.Warn("stream flush failed", "path", open.path(), "stream", open.StreamName, "err", err)
-			if errors.Is(err, syscall.E2BIG) {
-				d.respondError(rw, hdr, smb2.StatusDiskFull, sess)
-				return true
-			}
-			d.respondError(rw, hdr, statusFromErr(err), sess)
-			return true
 		}
+		size, sizeErr := open.streamSize()
 		now := filetimeFromTime(time.Now())
 		resp := smb2.CloseResponse{
 			CreationTime:   now,
 			LastAccessTime: now,
 			LastWriteTime:  now,
 			ChangeTime:     now,
-			AllocationSize: uint64(len(open.streamBuf)),
-			EndOfFile:      uint64(len(open.streamBuf)),
+			AllocationSize: uint64(size),
+			EndOfFile:      uint64(size),
 			FileAttributes: smb2.FileAttrNormal,
 		}
 		// The stream's size is exact and the times are the ones a fresh
 		// QUERY_INFO on this handle would have reported, so the echo is honest.
-		if closeAttribsUsable(req, resp) {
+		if sizeErr == nil && closeAttribsUsable(req, resp) {
 			resp.Flags = smb2.CloseFlagPostQueryAttrib
 		}
 		d.respondSuccess(rw, hdr, sess, smb2.EncodeCloseResponse(resp))
@@ -3360,7 +3333,8 @@ func openFileInfo(o *Open) (os.FileInfo, error) {
 	case o.IsPipe:
 		return nil, nil
 	case o.IsStream:
-		return streamFileInfo{name: o.StreamName, size: int64(len(o.streamBuf))}, nil
+		size, err := o.streamSize()
+		return streamFileInfo{name: o.StreamName, size: int64(size)}, err
 	}
 	return o.stat()
 }

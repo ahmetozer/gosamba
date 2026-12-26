@@ -72,18 +72,9 @@ type Open struct {
 	// uses NTFS stream syntax (foo.txt:com.apple.metadata:_kMDItemUserTags:$DATA)
 	// to write extended attributes. Rather than persist a separate file per
 	// xattr (which would litter the share with literal `:`-named files), we
-	// accept reads/writes on a synthetic in-memory buffer and discard on
-	// close — matching the existing "silently accept EA writes" pattern.
+	// keep the contents in an extended attribute of the file; see stream.go.
 	IsStream   bool
 	StreamName string
-	streamBuf  []byte
-	// streamWritten is set once the client WRITEs to this stream handle.
-	// streamSynthetic marks a buffer we fabricated (e.g. an empty AFP_AfpInfo
-	// blob) rather than loaded from disk; such a buffer is only flushed back to
-	// an xattr if the client actually wrote to it, so a mere read doesn't
-	// litter the file with a zeroed metadata stream.
-	streamWritten   bool
-	streamSynthetic bool
 
 	// GrantedAccess is the access mask the CREATE actually granted on this
 	// handle. Reported back via FileAccessInformation / FileAllInformation —
@@ -120,8 +111,8 @@ type Open struct {
 	// mu serializes the messages of concurrent frames that name this handle.
 	//
 	// Several of the fields above are mutable per-handle state with no lock of
-	// their own: the enumeration cursor, a named stream's buffer, a pipe's
-	// queued DCE/RPC response. They were safe only because a connection served
+	// their own: the enumeration cursor, a pipe's queued
+	// DCE/RPC response. They were safe only because a connection served
 	// one request at a time. The dispatcher now takes this lock around every
 	// message that carries a FileID (see lockOpenForMessage), shared for
 	// READ/WRITE on an ordinary file — which pread/pwrite and touch nothing

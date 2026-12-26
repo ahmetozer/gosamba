@@ -221,8 +221,8 @@ func TestStream_PersistAcrossHandles(t *testing.T) {
 	if open2 == nil {
 		t.Fatal("second stream open not registered")
 	}
-	if !bytes.Equal(open2.streamBuf, payload) {
-		t.Fatalf("reopened streamBuf = %q, want %q", open2.streamBuf, payload)
+	if got := readAll(t, d, sess, open2.FileID, 100); !bytes.Equal(got, payload) {
+		t.Fatalf("reopened stream = %q, want %q", got, payload)
 	}
 }
 

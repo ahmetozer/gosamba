@@ -151,7 +151,7 @@ func TestHardening_UnauthenticatedDispatchDenied(t *testing.T) {
 
 // TestHardening_StreamOffsetNoPanic sends a WRITE and a READ to an in-memory
 // stream handle with an offset above 2^63. Before the fix int(req.Offset) went
-// negative and panicked the streamBuf slice.
+// negative and panicked the slice.
 func TestHardening_StreamOffsetNoPanic(t *testing.T) {
 	d, sess, tree := newTestDispatcher(t, t.TempDir())
 	if err := os.WriteFile(filepath.Join(tree.Share.Path, "doc.txt"), []byte("body"), 0644); err != nil {
@@ -520,15 +520,15 @@ func TestHardening_StreamTruncatingDispositionClearsBuffer(t *testing.T) {
 	d.handleWrite(rw, smb2.Header{Command: smb2.CommandWrite}, buildWriteBody(o1.FileID, 0, long), sess)
 	d.handleClose(rw, smb2.Header{Command: smb2.CommandClose}, buildCloseBody(o1.FileID), sess)
 
-	// Reopen with OVERWRITE_IF: the buffer must start empty, not preloaded.
+	// Reopen with OVERWRITE_IF: the stream must start empty.
 	over := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOverwriteIf, DesiredAccess: smb2.AccessGenericAll}
 	d.handleCreateNamedStream(rw, hdr, sess, tree, over, "doc.txt", "s")
 	o2 := sess.GetOpen(d.LastCreatedFileID)
 	if o2 == nil {
 		t.Fatal("second stream open not registered")
 	}
-	if len(o2.streamBuf) != 0 {
-		t.Fatalf("truncating open preloaded %d bytes, want an empty buffer", len(o2.streamBuf))
+	if n, err := o2.streamSize(); n != 0 || err != nil {
+		t.Fatalf("stream has %d bytes after a truncating open (%v), want none", n, err)
 	}
 
 	// A short write must not leave the old tail behind.
@@ -541,7 +541,7 @@ func TestHardening_StreamTruncatingDispositionClearsBuffer(t *testing.T) {
 	if o3 == nil {
 		t.Fatal("third stream open not registered")
 	}
-	if string(o3.streamBuf) != string(short) {
-		t.Errorf("stream after truncating overwrite = %q, want %q (stale tail survived)", o3.streamBuf, short)
+	if got := readAll(t, d, sess, o3.FileID, 100); string(got) != string(short) {
+		t.Errorf("stream after truncating overwrite = %q, want %q (stale tail survived)", got, short)
 	}
 }

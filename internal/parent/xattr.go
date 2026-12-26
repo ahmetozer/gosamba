@@ -262,15 +262,25 @@ func readStreamXattr(path, stream string) ([]byte, error) {
 // but not write, say — falls back to the path form, which is no worse than the
 // behaviour this replaced.
 func writeStreamXattr(path, stream string, data []byte) error {
-	f, oerr := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	return setStreamXattr(path, stream, data, 0)
+}
+
+func setStreamXattr(path, stream string, data []byte, flags int) error {
+	f, oerr := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	switch {
 	case oerr == nil:
 		defer f.Close()
-		return classifySetxattrErr(unix.Fsetxattr(int(f.Fd()), streamXattrName(stream), data, 0))
+		return classifySetxattrErr(unix.Fsetxattr(int(f.Fd()), streamXattrName(stream), data, flags))
 	case errors.Is(oerr, syscall.ELOOP):
 		return oerr
 	}
-	return classifySetxattrErr(unix.Setxattr(path, streamXattrName(stream), data, 0))
+	return classifySetxattrErr(unix.Setxattr(path, streamXattrName(stream), data, flags))
+}
+
+// createStreamXattr creates the named stream, empty, and fails with EEXIST if it
+// is there already.
+func createStreamXattr(path, stream string) error {
+	return setStreamXattr(path, stream, nil, unix.XATTR_CREATE)
 }
 
 // classifySetxattrErr normalizes a set-xattr failure: ENOTSUP (filesystem has
