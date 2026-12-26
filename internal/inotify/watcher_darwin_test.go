@@ -25,7 +25,7 @@ func waitEvent(t *testing.T, w *Watcher, pred func(InotifyEvent) bool) InotifyEv
 }
 
 func TestWatcherDarwinCreateModifyDelete(t *testing.T) {
-	dir := t.TempDir()
+	dir := realTempDir(t)
 	w, err := New(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +62,7 @@ func TestWatcherDarwinCreateModifyDelete(t *testing.T) {
 // pre-existing file.txt inside the renamed subtree, and by creating a fresh
 // file inside the renamed directory afterward.
 func TestWatcherDarwinRenameSubtree(t *testing.T) {
-	root := t.TempDir()
+	root := realTempDir(t)
 	sub := filepath.Join(root, "sub")
 	if err := os.Mkdir(sub, 0o755); err != nil {
 		t.Fatal(err)
@@ -108,8 +108,8 @@ func TestWatcherDarwinRenameSubtree(t *testing.T) {
 // the watched tree) must have its pre-existing children watched too, not
 // just the directory itself.
 func TestWatcherDarwinNewPopulatedDirRecursive(t *testing.T) {
-	root := t.TempDir()
-	outside := t.TempDir()
+	root := realTempDir(t)
+	outside := realTempDir(t)
 
 	populated := filepath.Join(outside, "populated")
 	if err := os.Mkdir(populated, 0o755); err != nil {

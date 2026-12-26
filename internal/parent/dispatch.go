@@ -1154,12 +1154,15 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 
 	// Use normalization-insensitive resolution so an NFD-named file (created
 	// on macOS) can be found by an NFC lookup (Windows/Linux), and vice-versa.
-	// ResolveSecureNorm still enforces symlink-containment inside the share.
-	osPath, err := vfs.ResolveSecureNorm(tree.Share.Path, baseName, shareFoldsCase(tree))
+	// Lookup still enforces symlink-containment inside the share, and everything
+	// below that happens before the handle has a descriptor acts on the entry, not
+	// on its path.
+	entry, st, err := vfs.Lookup(tree.Share.Path, baseName, shareFoldsCase(tree))
 	if err != nil {
 		d.respondError(rw, hdr, statusFromResolveErr(err), sess)
 		return true
 	}
+	defer func() { entry.Close() }()
 	wantedDir := req.CreateOptions&smb2.CreateOptDirectoryFile != 0
 	wantedNonDir := req.CreateOptions&smb2.CreateOptNonDirFile != 0
 	wantsWrite := req.DesiredAccess&(smb2.AccessFileWriteData|smb2.AccessFileAppendData|smb2.AccessGenericAll|smb2.AccessGenericWrite) != 0
@@ -1195,22 +1198,17 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 		}
 	}
 
-	st, statErr := os.Lstat(osPath)
-	exists := statErr == nil
+	exists := st != nil
 	isDir := exists && st.IsDir()
 	// linkPath stays empty unless the branch below actually traverses an
 	// in-share symlink; see Open.LinkPath for why the empty case matters.
 	var linkPath string
 	var linkInfo os.FileInfo
-	if !exists && !os.IsNotExist(statErr) {
-		d.Log.Warn("create: lstat failed", "path", osPath, "err", statErr)
-		d.respondError(rw, hdr, statusFromErr(statErr), sess)
-		return true
-	}
+	var linkBirth time.Time
 
 	// An in-share symlink is served as the file it points at.
 	//
-	// ResolveSecureNorm deliberately returns the LEXICAL path of a symlink, so
+	// Lookup deliberately returns the symlink itself, so
 	// without this every call below would run against the link itself: the open
 	// is O_NOFOLLOW, which turns into ELOOP, and Lstat reports the link's own
 	// size (the length of the target path). That combination is exactly the
@@ -1236,21 +1234,18 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 	// place — open(2) follows the final link, unlink(2) and rename(2) do not —
 	// and so does this server, via Open.namePath().
 	if exists && st.Mode()&os.ModeSymlink != 0 {
-		target, lerr := vfs.ResolveLink(tree.Share.Path, osPath)
+		target, tst, lerr := vfs.FollowLink(tree.Share.Path, entry.Path)
 		if lerr != nil {
-			d.Log.Debug("create: symlink not followed", "path", osPath, "err", lerr)
+			d.Log.Debug("create: symlink not followed", "path", entry.Path, "err", lerr)
 			d.respondError(rw, hdr, statusFromResolveErr(lerr), sess)
 			return true
 		}
-		tst, terr := os.Lstat(target)
-		if terr != nil {
-			d.Log.Warn("create: lstat of symlink target failed", "path", target, "err", terr)
-			d.respondError(rw, hdr, statusFromErr(terr), sess)
-			return true
-		}
-		linkPath, linkInfo = osPath, st
-		osPath, st, isDir = target, tst, tst.IsDir()
+		linkPath, linkInfo = entry.Path, st
+		linkBirth, _ = birthTimeAt(entry.Dir, entry.Name)
+		entry.Close()
+		entry, st, isDir = target, tst, tst.IsDir()
 	}
+	osPath := entry.Path
 
 	// Directory/non-directory validation, BEFORE the disposition switch.
 	//
@@ -1316,7 +1311,7 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 	// opens with FILE_OPEN, not a truncating disposition, so nothing that wait
 	// was built for depends on this pre-check waiting too.)
 	if truncatingDisposition(req.CreateDisposition) && exists && !isDir {
-		if key, ok := shareKeyForPath(osPath); ok &&
+		if key, ok := shareKeyForInfo(st); ok &&
 			!sharedShareModes.check(key, req.DesiredAccess, req.ShareAccess) {
 			d.respondError(rw, hdr, smb2.StatusSharingViolation, sess)
 			return true
@@ -1338,14 +1333,14 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 			return true
 		}
 		if wantedDir {
-			if err := os.Mkdir(osPath, 0775); err != nil {
+			if err := entry.Mkdir(0775); err != nil {
 				d.Log.Warn("create: mkdir failed", "path", osPath, "err", err)
 				d.respondError(rw, hdr, statusFromErr(err), sess)
 				return true
 			}
 			isDir = true
 		} else {
-			f, err := os.OpenFile(osPath, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0664)
+			f, err := entry.Open(os.O_RDWR|os.O_CREATE|os.O_EXCL, 0664)
 			if err != nil {
 				d.Log.Warn("create: open EXCL failed", "path", osPath, "err", err)
 				d.respondError(rw, hdr, statusFromErr(err), sess)
@@ -1353,26 +1348,26 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 			}
 			f.Close()
 		}
-		st, _ = os.Lstat(osPath)
+		st, _ = entry.Lstat()
 		exists = true
 		createAction = smb2.CreateActionCreated
 	case smb2.CreateDispositionOpenIf:
 		if !exists {
 			if wantedDir {
-				if err := os.Mkdir(osPath, 0775); err != nil {
+				if err := entry.Mkdir(0775); err != nil {
 					d.respondError(rw, hdr, statusFromErr(err), sess)
 					return true
 				}
 				isDir = true
 			} else {
-				f, err := os.OpenFile(osPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0664)
+				f, err := entry.Open(os.O_RDWR|os.O_CREATE, 0664)
 				if err != nil {
 					d.respondError(rw, hdr, statusFromErr(err), sess)
 					return true
 				}
 				f.Close()
 			}
-			st, _ = os.Lstat(osPath)
+			st, _ = entry.Lstat()
 			exists = true
 			createAction = smb2.CreateActionCreated
 		}
@@ -1382,22 +1377,22 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 			return true
 		}
 		if !isDir {
-			if err := os.Truncate(osPath, 0); err != nil {
+			if err := emptyFile(entry, st); err != nil {
 				d.respondError(rw, hdr, statusFromErr(err), sess)
 				return true
 			}
 		}
 		createAction = smb2.CreateActionOverwritten
-		st, _ = os.Lstat(osPath)
+		st, _ = entry.Lstat()
 	case smb2.CreateDispositionOverwriteIf:
 		if exists && !isDir {
-			if err := os.Truncate(osPath, 0); err != nil {
+			if err := emptyFile(entry, st); err != nil {
 				d.respondError(rw, hdr, statusFromErr(err), sess)
 				return true
 			}
 			createAction = smb2.CreateActionOverwritten
 		} else if !exists {
-			f, err := os.OpenFile(osPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0664)
+			f, err := entry.Open(os.O_RDWR|os.O_CREATE, 0664)
 			if err != nil {
 				d.respondError(rw, hdr, statusFromErr(err), sess)
 				return true
@@ -1405,7 +1400,7 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 			f.Close()
 			createAction = smb2.CreateActionCreated
 		}
-		st, _ = os.Lstat(osPath)
+		st, _ = entry.Lstat()
 		exists = true
 	case smb2.CreateDispositionSupersede:
 		// FILE_SUPERSEDE is not FILE_OVERWRITE_IF. It shared that arm, so the
@@ -1422,13 +1417,13 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 		// (directory or normal) and stores none of its own — so the reset the
 		// spec describes is a no-op here rather than something skipped.
 		if exists && !isDir {
-			if err := os.Truncate(osPath, 0); err != nil {
+			if err := emptyFile(entry, st); err != nil {
 				d.respondError(rw, hdr, statusFromErr(err), sess)
 				return true
 			}
 			createAction = smb2.CreateActionSuperseded
 		} else if !exists {
-			f, err := os.OpenFile(osPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0664)
+			f, err := entry.Open(os.O_RDWR|os.O_CREATE, 0664)
 			if err != nil {
 				d.respondError(rw, hdr, statusFromErr(err), sess)
 				return true
@@ -1436,7 +1431,7 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 			f.Close()
 			createAction = smb2.CreateActionCreated
 		}
-		st, _ = os.Lstat(osPath)
+		st, _ = entry.Lstat()
 		exists = true
 	default:
 		d.respondError(rw, hdr, smb2.StatusInvalidParameter, sess)
@@ -1470,7 +1465,7 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 	// The share's read-only flag remains the ceiling; permissions only subtract
 	// from it, so a read-only share still reports no write access for a mode
 	// 0666 file.
-	granted := maximalAccess(osPath, tree.Share.ReadOnly)
+	granted := maximalAccess(entry.Dir, entry.Name, tree.Share.ReadOnly)
 
 	open := &Open{
 		Path:          osPath,
@@ -1483,8 +1478,7 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 	}
 	switch {
 	case linkPath != "":
-		open.nameInfo = linkInfo
-		open.nameBirth, _ = birthTime(linkPath)
+		open.nameInfo, open.nameBirth = linkInfo, linkBirth
 	case isDir:
 		open.nameInfo = st // nameBirth follows below, with the response's times
 	}
@@ -1496,16 +1490,18 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 		// or rename ops on this handle don't fail with EBADF. If RW fails
 		// (e.g. read-only filesystem), fall back to read-only when the client
 		// only asked for read-only access.
-		// O_NOFOLLOW on the leaf closes the TOCTOU window where a symlink
-		// swapped in after ResolveSecure would otherwise be followed silently.
-		f, err := os.OpenFile(osPath, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+		//
+		// This is by path and not through the entry on purpose: a rename that moved
+		// the folder before trackName did not reach this handle, so the handle must
+		// not exist. OpenFile refuses symlinks in all of the path.
+		f, err := vfs.OpenFile(tree.Share.Path, osPath, os.O_RDWR)
 		if err != nil && !wantsWrite && !errors.Is(err, syscall.ELOOP) {
 			// Read-only fallback. ELOOP is excluded because the retry would
-			// fail exactly the same way — O_NOFOLLOW refuses a symlink whatever
-			// the access mode. O_NONBLOCK is for a FIFO, which would hold up
+			// fail exactly the same way — a symlink is refused whatever the
+			// access mode. O_NONBLOCK is for a FIFO, which would hold up
 			// this request, and with it the end of the connection, until
 			// somebody writes to it.
-			f, err = os.OpenFile(osPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+			f, err = vfs.OpenFile(tree.Share.Path, osPath, os.O_RDONLY|syscall.O_NONBLOCK)
 		}
 		if err != nil {
 			// ELOOP can only mean a symlink was swapped in after the resolve
@@ -1621,7 +1617,7 @@ func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session
 	// F9: use real birth time (statx btime) for CreationTime in the CREATE
 	// response when the filesystem provides it. Falls back to ModTime.
 	createCtime := mtime
-	if bt, ok := birthTime(osPath); ok {
+	if bt, ok := birthTimeAt(entry.Dir, entry.Name); ok {
 		createCtime = filetimeFromTime(bt)
 		if isDir && linkPath == "" {
 			open.nameBirth = bt
@@ -1674,6 +1670,15 @@ func truncatingDisposition(disposition uint32) bool {
 		disposition == smb2.CreateDispositionSupersede
 }
 
+// emptyFile truncates an existing file. Like truncate(2), and unlike an open, it
+// refuses what has no contents of its own.
+func emptyFile(e vfs.Entry, info os.FileInfo) error {
+	if !info.Mode().IsRegular() {
+		return syscall.EINVAL
+	}
+	return e.Truncate()
+}
+
 // statusFromResolveErr maps a path-resolution failure to an NTSTATUS.
 //
 // A symlink the server will not follow is reported as
@@ -1683,15 +1688,18 @@ func truncatingDisposition(disposition uint32) bool {
 // statement is accurate: the path it asked for does not lead anywhere this
 // share can serve.
 //
-// Everything else — a lexical ".." escape, a symlink whose target is outside
-// the share — stays ACCESS_DENIED. That distinction is deliberate: a proven
+// An escape — a lexical "..", a symlink whose target is outside the share —
+// stays ACCESS_DENIED. That distinction is deliberate: a proven
 // containment failure is a refusal, not a missing name, and reporting it as one
 // would invite a client to retry by creating the name.
 func statusFromResolveErr(err error) smb2.Status {
-	if errors.Is(err, vfs.ErrDanglingLink) {
+	switch {
+	case errors.Is(err, vfs.ErrDanglingLink):
 		return smb2.StatusObjectPathNotFound
+	case errors.Is(err, vfs.ErrTraversal):
+		return smb2.StatusAccessDenied
 	}
-	return smb2.StatusAccessDenied
+	return statusFromErr(err) // the filesystem's own answer
 }
 
 // statusFromErr maps a filesystem error to the NTSTATUS a client expects.
@@ -2175,8 +2183,8 @@ func (d *Dispatcher) handleSetInfo(rw io.ReadWriter, hdr smb2.Header, body []byt
 		// link to a directory can always go.
 		if req.Buffer[0] != 0 && open.IsDir && !open.viaLink() {
 			full := false
-			_ = open.withPath(func(path string, _ os.FileInfo) error {
-				full = hasEntries(path)
+			_ = open.withPath(func(e vfs.Entry, _ os.FileInfo) error {
+				full = hasEntries(e)
 				return nil
 			})
 			if full {
@@ -2261,12 +2269,9 @@ func (d *Dispatcher) handleSetInfo(rw io.ReadWriter, hdr smb2.Header, body []byt
 
 // truncateOpen resizes the file behind an Open.
 //
-// It uses the descriptor CREATE already opened with O_NOFOLLOW rather than
-// re-resolving the path: os.Truncate follows symlinks, so a symlink swapped in
-// between CREATE and this SET_INFO would redirect the resize to whatever it
-// points at, bypassing the O_NOFOLLOW protection on the open. Directory
-// handles carry no descriptor and fall back to the path (where truncate is
-// EISDIR anyway).
+// It uses the descriptor CREATE already opened rather than the path, which can
+// lead to another file by now. Directory handles carry no descriptor, and have no
+// size to set.
 func truncateOpen(open *Open, size int64) error {
 	if open.File != nil {
 		if err := open.roomToExtend(size); err != nil {
@@ -2276,7 +2281,7 @@ func truncateOpen(open *Open, size int64) error {
 		open.settleUsage(nil)
 		return err
 	}
-	return open.withPath(func(path string, _ os.FileInfo) error { return os.Truncate(path, size) })
+	return open.withPath(func(vfs.Entry, os.FileInfo) error { return syscall.EISDIR })
 }
 
 // setTimesOnOpen applies access/modification times to the file behind an Open.
@@ -2298,8 +2303,8 @@ func setTimesOnOpen(open *Open, atime, mtime time.Time) error {
 // setTimesByPath is setTimes for a handle or a system without a descriptor to do
 // it with.
 func setTimesByPath(open *Open, ts []unix.Timespec) error {
-	return open.withPath(func(path string, _ os.FileInfo) error {
-		return unix.UtimesNanoAt(unix.AT_FDCWD, path, ts, unix.AT_SYMLINK_NOFOLLOW)
+	return open.withPath(func(e vfs.Entry, _ os.FileInfo) error {
+		return unix.UtimesNanoAt(e.Dir, e.Name, ts, unix.AT_SYMLINK_NOFOLLOW)
 	})
 }
 
@@ -2530,21 +2535,17 @@ func (d *Dispatcher) handleQueryDirectory(rw io.ReadWriter, hdr smb2.Header, bod
 		return true
 	}
 	if req.Flags&smb2.QueryDirRestartScans != 0 || open.dirEntries == nil {
-		dirPath, dirInfo, entries, err := readDirOf(open)
+		folder, dirInfo, parentInfo, entries, err := readDirOf(open)
 		if err != nil {
 			d.Log.Warn("query-dir: ReadDir failed", "path", open.path(), "err", err, "status", statusFromErr(err))
 			d.respondError(rw, hdr, statusFromErr(err), sess)
 			return true
 		}
+		defer open.useFolder(folder)()
 		// Prepend synthetic "." and ".." entries — Windows/macOS clients expect
-		// them. The parent may have no stat (the directory can be renamed or
-		// removed in between); ".." then gets the directory's own.
+		// them.
 		all := make([]os.DirEntry, 0, len(entries)+2)
 		all = append(all, syntheticDirEntry{name: ".", info: dirInfo})
-		parentInfo, parentErr := os.Lstat(filepath.Dir(dirPath))
-		if parentErr != nil {
-			parentInfo = dirInfo
-		}
 		all = append(all, syntheticDirEntry{name: "..", info: parentInfo})
 		all = append(all, entries...)
 
@@ -2575,7 +2576,7 @@ func (d *Dispatcher) handleQueryDirectory(rw io.ReadWriter, hdr smb2.Header, bod
 				filtered = append(filtered, e)
 			}
 		}
-		open.dirEntries, open.dirPath = filtered, dirPath
+		open.dirEntries = filtered
 		open.dirSent = 0
 		d.Log.Debug("query-dir: enumerated",
 			"path", open.path(),
@@ -2584,7 +2585,6 @@ func (d *Dispatcher) handleQueryDirectory(rw io.ReadWriter, hdr smb2.Header, bod
 			"pattern", pattern,
 		)
 	}
-	open.followDirEntries()
 
 	// Empty result on a fresh enumeration → STATUS_NO_SUCH_FILE.
 	// Empty result on a continuation → STATUS_NO_MORE_FILES.
@@ -2595,6 +2595,21 @@ func (d *Dispatcher) handleQueryDirectory(rw io.ReadWriter, hdr smb2.Header, bod
 	if open.dirSent >= len(open.dirEntries) {
 		d.respondError(rw, hdr, smb2.StatusNoMoreFiles, sess)
 		return true
+	}
+
+	if open.dirFolder == nil {
+		folder, err := open.openFolder()
+		if os.IsNotExist(err) {
+			// The directory was deleted, and its entries before it.
+			open.dirSent = len(open.dirEntries)
+			d.respondError(rw, hdr, smb2.StatusNoMoreFiles, sess)
+			return true
+		}
+		if err != nil {
+			d.respondError(rw, hdr, statusFromErr(err), sess)
+			return true
+		}
+		defer open.useFolder(folder)()
 	}
 
 	limit := len(open.dirEntries) - open.dirSent
@@ -2640,46 +2655,105 @@ func (d *Dispatcher) handleQueryDirectory(rw io.ReadWriter, hdr smb2.Header, bod
 	return true
 }
 
-// readDirOf reads the directory behind a handle, sorted by name. A rename waits
-// only until the directory is open, not until it is read.
-func readDirOf(open *Open) (path string, info os.FileInfo, entries []os.DirEntry, err error) {
-	var f *os.File
-	err = open.withPath(func(p string, i os.FileInfo) (err error) {
-		path, info = p, i
-		f, err = os.Open(p)
+// readDirOf opens and reads the directory behind a handle, sorted by name, and
+// describes it and its parent. A rename waits only until the directory is open,
+// not until it is read. The caller closes the directory.
+func readDirOf(open *Open) (folder *os.File, info, parent os.FileInfo, entries []os.DirEntry, err error) {
+	err = open.withPath(func(e vfs.Entry, i os.FileInfo) (err error) {
+		info, parent = i, i
+		// The parent of the share's own folder is not part of the share.
+		if e.Name != "." {
+			if above, perr := vfs.LstatAt(e.Dir, "."); perr == nil {
+				parent = above
+			}
+		}
+		folder, err = e.Open(os.O_RDONLY|syscall.O_DIRECTORY, 0)
 		return err
 	})
 	if err != nil {
-		return "", nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	defer f.Close()
-	entries, err = f.ReadDir(-1)
-	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
-	return path, info, entries, err
+	read, err := folder.ReadDir(-1)
+	if err != nil {
+		folder.Close()
+		return nil, nil, nil, nil, err
+	}
+	slices.SortFunc(read, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	listed := make([]listedEntry, len(read))
+	for i := range read {
+		listed[i].DirEntry = read[i]
+		read[i] = &listed[i]
+	}
+	return folder, info, parent, read, nil
 }
 
-// followDirEntries repairs the entries of an enumeration whose directory was
-// renamed since: they stat themselves by the path they were read from.
-func (o *Open) followDirEntries() {
-	path := o.path()
-	if o.dirPath == path || o.dirPath == "" {
-		return
+// listedEntry is an entry that readDirOf found. It is looked at through the open
+// directory. An entry of package os looks at itself by path, which can lead
+// elsewhere by then.
+type listedEntry struct{ os.DirEntry }
+
+// openFolder opens the directory behind a handle to look at its entries.
+func (o *Open) openFolder() (f *os.File, err error) {
+	err = o.withPath(func(e vfs.Entry, _ os.FileInfo) (err error) {
+		f, err = e.Open(os.O_RDONLY|syscall.O_DIRECTORY, 0)
+		return err
+	})
+	return f, err
+}
+
+// useFolder makes f the directory whose entries are listed, and returns what ends
+// that. It is not kept between requests, because an open directory keeps a disk
+// from being unmounted.
+func (o *Open) useFolder(f *os.File) (done func()) {
+	o.dirFolder = f
+	return func() {
+		o.dirFolder = nil
+		f.Close()
 	}
-	for i, e := range o.dirEntries {
-		if _, ok := e.(syntheticDirEntry); !ok {
-			o.dirEntries[i] = movedDirEntry{DirEntry: e, path: filepath.Join(path, e.Name())}
+}
+
+// entryInfo describes an entry of the listing.
+func (o *Open) entryInfo(ent os.DirEntry) (os.FileInfo, error) {
+	if _, ok := ent.(*listedEntry); ok && o.dirFolder != nil {
+		return vfs.LstatAt(int(o.dirFolder.Fd()), ent.Name())
+	}
+	return ent.Info()
+}
+
+// streamFolder returns the path under which a listing asks for the streams of its
+// entries, with a slash at the end. Where the system has none for the open
+// directory, that is the ordinary one: opening every file instead would make
+// listings slow. Then a symlink that takes the directory's place at the wrong
+// moment can make the listing show the Finder Info of a file outside the share.
+func (o *Open) streamFolder() string {
+	if o.dirFolder != nil {
+		if path, ok := vfs.FolderPath(int(o.dirFolder.Fd())); ok {
+			return path
 		}
 	}
-	o.dirPath = path
+	return strings.TrimSuffix(o.path(), "/") + "/"
 }
 
-// movedDirEntry is an entry of a directory that was renamed after it was read.
-type movedDirEntry struct {
-	os.DirEntry
-	path string
+// streamPath returns the path for the streams of one entry, or "" if there are none
+// to show. A symlink has those of its target, if that is in the share. The caller
+// calls done after that, if there is one.
+func (o *Open) streamPath(folder, name string, info os.FileInfo) (path string, done func()) {
+	switch {
+	case name == "..": // for the share's own folder that is outside
+		return "", nil
+	case info.Mode()&os.ModeSymlink == 0:
+		return folder + name, nil
+	}
+	target, _, err := vfs.FollowLink(o.shareRoot(), filepath.Join(o.path(), name))
+	if err != nil {
+		return "", nil
+	}
+	if folder, ok := vfs.FolderPath(target.Dir); ok {
+		return folder + target.Name, target.Close
+	}
+	target.Close()
+	return target.Path, nil
 }
-
-func (e movedDirEntry) Info() (os.FileInfo, error) { return os.Lstat(e.path) }
 
 // matchSMBPattern lives in wildcard.go: SMB search patterns use the DOS
 // grammar (only `*` and `?` are metacharacters), not shell globbing, and they
@@ -2958,7 +3032,7 @@ func encodeDirEntriesLimited(open *Open, maxBytes int, infoClass uint8, limit in
 	// Start offset of the record appended most recently, so the chain is linked
 	// in constant time per record rather than by re-walking it.
 	prevStart := 0
-	dirPath := open.path()
+	dirPath := open.streamFolder()
 	var xattrNames [1024]byte
 	for i := open.dirSent; i < len(open.dirEntries) && encoded < limit; i++ {
 		ent := open.dirEntries[i]
@@ -2971,7 +3045,7 @@ func encodeDirEntriesLimited(open *Open, maxBytes int, infoClass uint8, limit in
 		}
 		var info os.FileInfo
 		if needStat {
-			fi, ierr := ent.Info()
+			fi, ierr := open.entryInfo(ent)
 			if ierr != nil || fi == nil {
 				// The entry vanished between the scan and now (or is an
 				// unstattable synthetic "."/".."). Skip the record but still
@@ -2997,7 +3071,6 @@ func encodeDirEntriesLimited(open *Open, maxBytes int, infoClass uint8, limit in
 		)
 		maxAccess := shareAccess
 		if useAAPL && info != nil {
-			entryPath := filepath.Join(dirPath, name)
 			// Per-file maximal access rather than the share-wide constant.
 			// macOS seeds a vnode's max-access cache straight from this field
 			// (smb_smb_2.c sets FA_MAX_ACCESS_VALID from it), so a listing
@@ -3009,7 +3082,11 @@ func encodeDirEntriesLimited(open *Open, maxBytes int, infoClass uint8, limit in
 			if granted := entryAccessMask(info, ident, readOnlyShare); granted != 0 {
 				maxAccess = granted
 			}
-			hasFork, hasFinderInfo := appleStreams(entryPath, xattrNames[:])
+			var hasFork, hasFinderInfo bool
+			entryPath, done := open.streamPath(dirPath, name, info)
+			if entryPath != "" {
+				hasFork, hasFinderInfo = appleStreams(entryPath, xattrNames[:])
+			}
 			if hasFork && !info.IsDir() {
 				// Report the AAPL resource-fork size from its backing ADS
 				// xattr. Only the length is wanted, so size the attribute
@@ -3030,6 +3107,9 @@ func encodeDirEntriesLimited(open *Open, maxBytes int, infoClass uint8, limit in
 				if raw, ok := entryFinderInfo(entryPath); ok {
 					finderInfo = compressedFinderInfo(raw)
 				}
+			}
+			if done != nil {
+				done()
 			}
 		}
 		rec := encodeDirRecordFinderInfo(name, info, infoClass, useAAPL, maxAccess, rforkSize, finderInfo)
@@ -3853,8 +3933,8 @@ func (d *Dispatcher) handleChangeNotify(rw io.ReadWriter, hdr smb2.Header, body 
 	// rename.
 	var root string
 	var w *inotify.Watcher
-	err = open.withPath(func(path string, _ os.FileInfo) error {
-		root = path
+	err = open.withPath(func(e vfs.Entry, _ os.FileInfo) error {
+		root = vfs.RealPath(open.shareRoot(), e.Path) // the watcher refuses symlinks
 		return nil
 	})
 	if err == nil {

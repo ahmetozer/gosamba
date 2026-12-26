@@ -37,8 +37,9 @@ watch very large trees and want the cap to scale with it.
   of the file, which limits the size of a stream such as a resource fork: about
   4 KB on ext4, at most 64 KB on other Linux filesystems, and 64 MB on macOS. A
   write beyond that fails with "disk full".
-- **Safe path handling** — symlink-escape and path-traversal protection keep
-  access inside the share root.
+- **Safe path handling** — symlinks are followed inside the share only, and the
+  kernel enforces it at the moment of access, so swapping a folder for a symlink
+  does not lead out of the share.
 - **Per-share access control** — read-only and guest shares, with per-user
   share allow-lists.
 - **Time Machine shares** — checked settings and an optional size limit; see

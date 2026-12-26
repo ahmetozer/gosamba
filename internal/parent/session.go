@@ -15,12 +15,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/ahmetozer/gosamba/internal/config"
 	"github.com/ahmetozer/gosamba/internal/identity"
 	"github.com/ahmetozer/gosamba/internal/ntlm"
 	"github.com/ahmetozer/gosamba/internal/smb2"
 	"github.com/ahmetozer/gosamba/internal/smb3"
 	"github.com/ahmetozer/gosamba/internal/transport"
+	"github.com/ahmetozer/gosamba/internal/vfs"
 )
 
 // Tree is one TREE_CONNECT'd share within a Session.
@@ -107,10 +110,10 @@ type Open struct {
 	// some clients).
 	pipeOut []byte
 
-	// Directory enumeration state (for repeated QUERY_DIRECTORY calls). dirPath
-	// is where the entries were read.
+	// Directory enumeration state (for repeated QUERY_DIRECTORY calls). dirFolder
+	// is the open directory while one of them runs, and nil otherwise.
 	dirEntries []os.DirEntry
-	dirPath    string
+	dirFolder  *os.File
 	dirSent    int
 	dirRestart bool
 
@@ -173,7 +176,15 @@ func (o *Open) stat() (info os.FileInfo, err error) {
 	if o.File != nil {
 		return o.File.Stat()
 	}
-	err = o.withPath(func(_ string, now os.FileInfo) error {
+	if o.nameInfo != nil && !o.viaLink() {
+		// The answer is about the object that CREATE opened or there is none, so
+		// here it does no harm if a folder on the way has become a symlink.
+		mu := nameLock(o.nameInfo)
+		mu.RLock()
+		defer mu.RUnlock()
+		return o.checkName(unix.AT_FDCWD, o.path(), o.nameInfo)
+	}
+	err = o.withPath(func(_ vfs.Entry, now os.FileInfo) error {
 		info = now
 		return nil
 	})
@@ -188,8 +199,8 @@ func (o *Open) birth() (t time.Time, ok bool) {
 	case o.nameInfo != nil && !o.viaLink():
 		return o.nameBirth, !o.nameBirth.IsZero()
 	}
-	_ = o.withPath(func(path string, _ os.FileInfo) error {
-		t, ok = birthTime(path)
+	_ = o.withPath(func(e vfs.Entry, _ os.FileInfo) error {
+		t, ok = birthTimeAt(e.Dir, e.Name)
 		return nil
 	})
 	return t, ok
@@ -201,7 +212,7 @@ func (o *Open) withRef(fn func(fileRef) error) error {
 	if o.File != nil {
 		return fn(fileRef{file: o.File})
 	}
-	return o.withPath(func(path string, _ os.FileInfo) error { return fn(fileRef{path: path}) })
+	return o.withPath(func(e vfs.Entry, _ os.FileInfo) error { return withEntryRef(e, fn) })
 }
 
 // Session holds per-SMB-session state once auth completes.

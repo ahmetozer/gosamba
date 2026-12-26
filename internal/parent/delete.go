@@ -9,6 +9,8 @@ import (
 	"sync"
 	"syscall"
 	"unicode/utf8"
+
+	"github.com/ahmetozer/gosamba/internal/vfs"
 )
 
 // Deleting and renaming by name, and what a rename means for other handles.
@@ -192,49 +194,60 @@ func spellingOf(path, name string) string {
 	return path[:i]
 }
 
+// shareRoot returns the path of the share that o belongs to. Tests have handles
+// without one.
+func (o *Open) shareRoot() string {
+	if o.Tree == nil || o.Tree.Share.Path == "" {
+		return "/"
+	}
+	return o.Tree.Share.Path
+}
+
 // lockName takes the lock for the object that o's name leads to and reports
 // whether the name still leads to what CREATE opened. The caller unlocks either
-// way, and gets what Lstat says about the name. fs.ErrNotExist means the name is
-// gone or belongs to something newer.
-func (o *Open) lockName() (info os.FileInfo, unlock func(), err error) {
+// way, and gets the name as an entry and what Lstat says about it. fs.ErrNotExist
+// means the name is gone or belongs to something newer.
+func (o *Open) lockName() (e vfs.Entry, info os.FileInfo, unlock func(), err error) {
 	// The descriptor keeps the inode number from being used again, so for a file
 	// that is all there is to compare. A directory or a symlink has none, and its
 	// number can come back with the next object; see nameBirth.
 	want := o.nameInfo
 	if want == nil && o.File != nil {
 		if want, err = o.File.Stat(); err != nil {
-			return nil, func() {}, err
+			return e, nil, func() {}, err
 		}
 	}
 	mu := nameLock(want)
 	mu.Lock()
-	info, err = o.checkName(o.namePath(), want)
-	return info, mu.Unlock, err
+	if e, err = vfs.OpenEntry(o.shareRoot(), o.namePath()); err == nil {
+		info, err = o.checkName(e.Dir, e.Name, want)
+	}
+	return e, info, func() { e.Close(); mu.Unlock() }, err
 }
 
-// checkName fails with fs.ErrNotExist unless path leads to want, which is
-// o.nameInfo or comes from o's descriptor.
-func (o *Open) checkName(path string, want os.FileInfo) (os.FileInfo, error) {
-	now, err := os.Lstat(path)
+// checkName fails with fs.ErrNotExist unless name in the folder dir leads to want,
+// which is o.nameInfo or comes from o's descriptor.
+func (o *Open) checkName(dir int, name string, want os.FileInfo) (os.FileInfo, error) {
+	now, err := vfs.LstatAt(dir, name)
 	if err != nil {
 		return nil, err
 	}
-	if !os.SameFile(want, now) {
+	if !vfs.SameFile(want, now) {
 		return nil, fs.ErrNotExist
 	}
 	if want == o.nameInfo {
-		if birth, _ := birthTime(path); !birth.Equal(o.nameBirth) {
+		if birth, _ := birthTimeAt(dir, name); !birth.Equal(o.nameBirth) {
 			return nil, fs.ErrNotExist
 		}
 	}
 	return now, nil
 }
 
-// withPath runs fn on the path of the object that the handle reads and writes,
+// withPath runs fn on the entry of the object that the handle reads and writes,
 // and on what Lstat says about it. No delete or rename of this server runs
 // meanwhile, so fn should be quick and must not use withPath or lockName itself.
 // It fails with fs.ErrNotExist if the object is gone.
-func (o *Open) withPath(fn func(path string, info os.FileInfo) error) error {
+func (o *Open) withPath(fn func(e vfs.Entry, info os.FileInfo) error) error {
 	var want os.FileInfo
 	switch {
 	case o.File != nil:
@@ -249,19 +262,22 @@ func (o *Open) withPath(fn func(path string, info os.FileInfo) error) error {
 	mu.RLock()
 	defer mu.RUnlock()
 
-	path := o.path()
+	e, err := vfs.OpenEntry(o.shareRoot(), o.path())
+	if err != nil {
+		return err
+	}
+	defer e.Close()
 	var info os.FileInfo
-	var err error
 	if want != nil {
-		info, err = o.checkName(path, want)
+		info, err = o.checkName(e.Dir, e.Name, want)
 	} else {
 		// Behind a link to a directory: nameInfo describes the link.
-		info, err = os.Lstat(path)
+		info, err = e.Lstat()
 	}
 	if err != nil {
 		return err
 	}
-	return fn(path, info)
+	return fn(e, info)
 }
 
 // deleteOnClose removes what the client marked for deletion. Every way a handle
@@ -284,7 +300,7 @@ func (o *Open) deleteOnClose() error {
 	// link to a directory, delete the directory and everything in it.
 	//
 	// Another handle can rename it until the lock is held.
-	info, unlock, err := o.lockName()
+	e, info, unlock, err := o.lockName()
 	defer unlock()
 	victim := o.namePath()
 	// Never let DELETE_ON_CLOSE on the tree root remove the shared
@@ -302,9 +318,9 @@ func (o *Open) deleteOnClose() error {
 	}
 	if err == nil {
 		if o.IsStream {
-			err = removeStreamXattr(victim, o.StreamName)
+			err = withEntryRef(e, func(r fileRef) error { return r.removeStream(o.StreamName) })
 		} else {
-			err = os.Remove(victim)
+			err = e.Remove(info.IsDir())
 			if err == nil && o.Tree != nil && o.Tree.usage != nil && isLastName(info) {
 				o.Tree.usage.replaced(victim, info, nil)
 			}
@@ -320,8 +336,8 @@ func (o *Open) deleteOnClose() error {
 
 // hasEntries reports whether there is something in the directory. One that cannot
 // be read counts as empty: only the delete itself can tell.
-func hasEntries(dir string) bool {
-	f, err := os.Open(dir)
+func hasEntries(dir vfs.Entry) bool {
+	f, err := dir.Open(os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return false
 	}
@@ -359,23 +375,28 @@ func (o *Open) deleteOnRelease() {
 // pointed at untouched. That is the only answer consistent with the
 // source side above.
 func (o *Open) rename(newPath string, replace bool) error {
-	info, unlock, err := o.lockName()
+	e, info, unlock, err := o.lockName()
 	defer unlock()
 	if err != nil {
 		return err
 	}
+	to, err := vfs.OpenEntry(o.shareRoot(), newPath)
+	if err != nil {
+		return err
+	}
+	defer to.Close()
 	from := o.namePath()
 	others := otherSpellings(from)
 	var target os.FileInfo // what the rename replaces, if that has to be known
 	if replace && o.Tree != nil && o.Tree.usage != nil {
-		if target, err = os.Lstat(newPath); err != nil || os.SameFile(info, target) || !isLastName(target) {
+		if target, err = to.Lstat(); err != nil || vfs.SameFile(info, target) || !isLastName(target) {
 			target = nil
 		}
 	}
 	if replace {
-		err = os.Rename(from, newPath)
+		err = e.Rename(to)
 	} else {
-		err = renameNoReplace(from, newPath)
+		err = renameNoReplace(e, to)
 	}
 	if err != nil {
 		return err
@@ -389,7 +410,7 @@ func (o *Open) rename(newPath string, replace bool) error {
 	o.moveNames(from, newPath, others)
 	if o.nameInfo != nil {
 		// Some FUSE filesystems derive the inode number from the path.
-		if now, err := os.Lstat(newPath); err == nil {
+		if now, err := to.Lstat(); err == nil {
 			o.nameInfo = now
 		}
 	}
@@ -403,9 +424,9 @@ func (o *Open) rename(newPath string, replace bool) error {
 // Lstat, not Stat, so an existing symlink at the destination is judged
 // as an object in its own right rather than by whatever it points at.
 // That is the same rule the rename itself follows.
-func checkedRename(from, to string) error {
-	if _, err := os.Lstat(to); err == nil {
+func checkedRename(from, to vfs.Entry) error {
+	if _, err := to.Lstat(); err == nil {
 		return syscall.EEXIST
 	}
-	return os.Rename(from, to)
+	return from.Rename(to)
 }

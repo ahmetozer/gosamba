@@ -1,7 +1,9 @@
 package parent
 
 import (
+	"os"
 	"sync"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -199,11 +201,10 @@ func shareKeyForFd(fd int) (fileKey, bool) {
 	return fileKey{dev: uint64(st.Dev), ino: st.Ino}, true
 }
 
-// shareKeyForPath returns the (device, inode) identity of path without
-// following a final symlink, for the pre-open check.
-func shareKeyForPath(path string) (fileKey, bool) {
-	var st unix.Stat_t
-	if err := unix.Lstat(path, &st); err != nil {
+// shareKeyForInfo is shareKeyForFd for a file that was looked at but not opened.
+func shareKeyForInfo(info os.FileInfo) (fileKey, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
 		return fileKey{}, false
 	}
 	return fileKey{dev: uint64(st.Dev), ino: st.Ino}, true

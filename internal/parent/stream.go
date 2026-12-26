@@ -64,20 +64,20 @@ func synthAFPInfo() []byte {
 var streamLocks [streamLockCount]sync.Mutex
 
 // withStream runs fn like withPath, and alone among those that use this stream.
-func (o *Open) withStream(fn func(path string) error) error {
-	return o.withPath(func(path string, info os.FileInfo) error {
+func (o *Open) withStream(fn func(fileRef) error) error {
+	return o.withPath(func(e vfs.Entry, info os.FileInfo) error {
 		_, ino := unixModeAndInode(info)
 		mu := &streamLocks[ino%streamLockCount]
 		mu.Lock()
 		defer mu.Unlock()
-		return fn(path)
+		return withEntryRef(e, fn)
 	})
 }
 
 // streamContents returns what a client sees in a stream. A filesystem without
 // extended attributes has only empty ones.
-func streamContents(path, stream string) ([]byte, error) {
-	data, err := readStreamXattr(path, stream)
+func streamContents(r fileRef, stream string) ([]byte, error) {
+	data, err := r.readStream(stream)
 	if err != nil && !errors.Is(err, errXattrUnsupported) {
 		return nil, err
 	}
@@ -97,23 +97,27 @@ func validStream(stream string, data []byte) []byte {
 
 // streamSize is the length of streamContents.
 func (o *Open) streamSize() (size int, err error) {
-	err = o.withPath(func(path string, _ os.FileInfo) error {
-		var err error
-		if size, err = streamXattrSize(path, o.StreamName); errors.Is(err, errXattrUnsupported) {
+	err = o.withRef(func(r fileRef) (err error) {
+		if size, _, err = r.findStream(o.StreamName); errors.Is(err, errXattrUnsupported) {
 			return nil
 		}
 		return err
 	})
-	if isAFPInfoStream(o.StreamName) {
-		size = max(size, afpInfoSize)
+	return validStreamSize(o.StreamName, size), err
+}
+
+// validStreamSize is the length of what validStream returns for size bytes.
+func validStreamSize(stream string, size int) int {
+	if isAFPInfoStream(stream) {
+		return max(size, afpInfoSize)
 	}
-	return size, err
+	return size
 }
 
 // readStreamAt returns a copy of at most length bytes from offset, or io.EOF.
 func (o *Open) readStreamAt(offset uint64, length uint32) (part []byte, err error) {
-	err = o.withStream(func(path string) error {
-		data, err := streamContents(path, o.StreamName)
+	err = o.withStream(func(r fileRef) error {
+		data, err := streamContents(r, o.StreamName)
 		if err != nil {
 			return err
 		}
@@ -142,12 +146,12 @@ func (o *Open) writeStreamAt(data []byte, offset int) error {
 // without extended attributes drops them without an error, because Finder would
 // not copy a file to it at all otherwise.
 func (o *Open) changeStream(change func([]byte) []byte) error {
-	return o.withStream(func(path string) error {
-		data, err := streamContents(path, o.StreamName)
+	return o.withStream(func(r fileRef) error {
+		data, err := streamContents(r, o.StreamName)
 		if err != nil {
 			return err
 		}
-		err = writeStreamXattr(path, o.StreamName, validStream(o.StreamName, change(data)))
+		err = r.writeStream(o.StreamName, validStream(o.StreamName, change(data)))
 		if errors.Is(err, errXattrUnsupported) {
 			return nil
 		}
@@ -166,8 +170,8 @@ func resizeStream(data []byte, size int) []byte {
 // openStreamBase opens the file or directory that the stream belongs to, to sync
 // it. O_NONBLOCK is for a FIFO, which must not hold up the name lock.
 func (o *Open) openStreamBase() (f *os.File, err error) {
-	err = o.withPath(func(path string, _ os.FileInfo) error {
-		f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	err = o.withPath(func(e vfs.Entry, _ os.FileInfo) (err error) {
+		f, err = e.Open(os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		return err
 	})
 	return f, err
@@ -222,11 +226,17 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 	// Plain ResolveSecure misses a base file stored NFD-encoded (the norm on
 	// macOS) when the client addresses it in NFC, so a stream on such a file
 	// looked like "base does not exist" and the whole open failed.
-	osPath, err := vfs.ResolveSecureNorm(tree.Share.Path, baseName, shareFoldsCase(tree))
-	if err != nil {
+	base, baseInfo, err := vfs.Lookup(tree.Share.Path, baseName, shareFoldsCase(tree))
+	if errors.Is(err, vfs.ErrTraversal) || errors.Is(err, vfs.ErrDanglingLink) {
 		d.respondError(rw, hdr, smb2.StatusAccessDenied, sess)
 		return true
 	}
+	if err == nil && baseInfo != nil && baseInfo.Mode()&os.ModeSymlink != 0 {
+		link := base
+		base, baseInfo, err = vfs.FollowLink(tree.Share.Path, link.Path)
+		link.Close()
+	}
+	defer base.Close()
 	// The base object must exist — but it may be a DIRECTORY. macOS opens named
 	// streams on directories to carry Finder metadata (tags, labels, custom
 	// icons): smb2fs_smb_get_create_options() in Apple's smbfs deliberately
@@ -237,13 +247,10 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 	// fail with EIO on any folder in the share.
 	//
 	// Nothing downstream needs a file handle: this function never opens the base
-	// object, the stream helpers in xattr.go are path-based (Getxattr/Setxattr/
-	// Removexattr, all valid on a directory), and CLOSE's delete-on-close for a
-	// stream removes only the backing xattr — it returns before the unlink that
-	// serves ordinary handles. Path containment is unaffected: it is enforced by
-	// ResolveSecureNorm above, not by the vnode type.
-	baseInfo, statErr := os.Lstat(osPath)
-	if statErr != nil {
+	// object for data, the stream helpers in xattr.go work on a directory as well,
+	// and CLOSE's delete-on-close for a stream removes only the backing xattr — it
+	// returns before the unlink that serves ordinary handles.
+	if err != nil || baseInfo == nil {
 		// Map missing/permission/traversal to OBJECT_NAME_NOT_FOUND so the
 		// client doesn't retry.
 		d.respondError(rw, hdr, smb2.StatusObjectNameNotFound, sess)
@@ -256,7 +263,12 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 	// one that already exists must fail with STATUS_OBJECT_NAME_COLLISION.
 	// Accepting every disposition silently materialised an empty stream on any
 	// probe, so clients could never tell "no such stream" from "empty stream".
-	exists, existErr := streamExists(osPath, streamName)
+	osPath := base.Path
+	size, exists := 0, false
+	existErr := withEntryRef(base, func(r fileRef) (err error) {
+		size, exists, err = r.findStream(streamName)
+		return err
+	})
 	switch {
 	case errors.Is(existErr, errXattrUnsupported):
 		// The filesystem cannot store streams at all (FAT/exFAT, some network
@@ -329,21 +341,19 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 	trackName(open)
 	added := false
 	defer giveBack(open, &added)
-	open.nameBirth, _ = birthTime(osPath)
+	open.nameBirth, _ = birthTimeAt(base.Dir, base.Name)
 	switch {
 	case truncatesStream(req.CreateDisposition):
-		err = open.changeStream(func([]byte) []byte { return nil })
+		size, err = 0, open.changeStream(func([]byte) []byte { return nil })
 	case createAction == smb2.CreateActionCreated:
-		err = open.withStream(func(path string) error { return createStreamXattr(path, streamName) })
+		err = open.withStream(func(r fileRef) error { return r.createStream(streamName) })
 		if errors.Is(err, unix.EEXIST) && req.CreateDisposition == smb2.CreateDispositionOpenIf {
 			// Another handle was faster, and may have written to it by now.
-			createAction, err = smb2.CreateActionOpened, nil
+			createAction = smb2.CreateActionOpened
+			size, err = open.streamSize()
 		}
 	}
-	size := 0
-	if err == nil {
-		size, err = open.streamSize()
-	}
+	size = validStreamSize(streamName, size)
 	if err != nil {
 		d.Log.Warn("stream open failed", "path", osPath, "stream", streamName, "err", err)
 		d.respondError(rw, hdr, statusFromErr(err), sess)

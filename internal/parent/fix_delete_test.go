@@ -339,10 +339,10 @@ func TestFixRename_WithoutKernelSupport(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := checkedRename(from, to); statusFromErr(err) != smb2.StatusObjectNameCollision {
+	if err := checkedRename(entryOf(t, from), entryOf(t, to)); statusFromErr(err) != smb2.StatusObjectNameCollision {
 		t.Errorf("rename to an existing name: %v", err)
 	}
-	if err := checkedRename(from, to+"2"); err != nil || !fileExists(t, to+"2") {
+	if err := checkedRename(entryOf(t, from), entryOf(t, to+"2")); err != nil || !fileExists(t, to+"2") {
 		t.Errorf("rename to a free name: %v", err)
 	}
 }

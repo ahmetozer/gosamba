@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/ahmetozer/gosamba/internal/config"
 	"github.com/ahmetozer/gosamba/internal/smb2"
 )
@@ -313,7 +315,7 @@ func TestMaxAccess_UnreadableFileDropsReadBits(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(p, 0o600) })
 
-	got := maximalAccess(p, false)
+	got := maximalAccess(unix.AT_FDCWD, p, false)
 	if got&accFileReadData != 0 {
 		t.Errorf("mode 0000 file mask %#08x still reports FILE_READ_DATA", got)
 	}
@@ -334,10 +336,10 @@ func TestMaxAccess_UnreadableFileDropsReadBits(t *testing.T) {
 // rather than locking the client out of the object.
 func TestMaxAccess_MissingPathFallsBackToCeiling(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "does-not-exist")
-	if got := maximalAccess(missing, false); got != accessFileAllAccess {
+	if got := maximalAccess(unix.AT_FDCWD, missing, false); got != accessFileAllAccess {
 		t.Fatalf("mask for a vanished path = %#08x, want the ceiling %#08x", got, accessFileAllAccess)
 	}
-	if got := maximalAccess(missing, true); got != accessReadOnlyShare {
+	if got := maximalAccess(unix.AT_FDCWD, missing, true); got != accessReadOnlyShare {
 		t.Fatalf("read-only mask for a vanished path = %#08x, want %#08x", got, accessReadOnlyShare)
 	}
 }

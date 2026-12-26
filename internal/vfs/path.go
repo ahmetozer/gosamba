@@ -68,6 +68,9 @@ func Resolve(root, smbPath string) (string, error) {
 // must follow it with ResolveLink: the lexical path is the link itself, and an
 // O_NOFOLLOW open of a link fails with ELOOP.
 //
+// This is a check only. By the time the caller does something with the path, it can
+// lead elsewhere, so use it with OpenEntry or OpenFile, or let Lookup do it all.
+//
 // Returns ErrTraversal when the path escapes the share root, and
 // ErrDanglingLink when the leaf is a symlink inside the share whose target does
 // not exist — both refusals, but different ones (see ErrDanglingLink).
@@ -156,9 +159,10 @@ func checkLinks(root, lexical string) (string, error) {
 
 	// What follows is not a link, or does not exist, so its name stays.
 	rest := lexical[len(checkPath):]
-	if info.Mode()&os.ModeSymlink != 0 && len(checkPath) > len(root) {
+	if info.Mode()&os.ModeSymlink != 0 && rest == "" && len(checkPath) > len(root) {
 		// The link itself is what the caller names, so it has to be in the
-		// share too, not only what it leads to.
+		// share too, not only what it leads to. With something new below it, it
+		// is a folder on the way like any other.
 		dir, name := filepath.Split(checkPath)
 		if real, err = filepath.EvalSymlinks(dir); err != nil || !contained(canonRoot, real) {
 			return "", ErrTraversal
@@ -207,10 +211,10 @@ func contained(canonRoot, p string) bool {
 // O_NOFOLLOW fails with ELOOP, which is why an in-share symlink was unopenable
 // over SMB even though the share is perfectly willing to serve its target.
 //
-// Callers use this to obtain the path they should actually open. Containment is
-// re-proven here rather than assumed: ResolveSecure ran against the state of
-// the filesystem at the time, and re-resolving now is what keeps a link that
-// has since been repointed outside the share from being opened.
+// Callers use this, through FollowLink, to obtain the path they should actually
+// open. Containment is re-proven here rather than assumed: ResolveSecure ran
+// against the state of the filesystem at the time, and re-resolving now is what
+// keeps a link that has since been repointed outside the share from being opened.
 //
 // Returns ErrDanglingLink when the target does not exist and ErrTraversal when
 // it exists but lies outside root.

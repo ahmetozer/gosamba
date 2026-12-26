@@ -9,6 +9,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/ahmetozer/gosamba/internal/vfs"
 )
 
 // adsXattrPrefix namespaces NTFS alternate-data-stream (ADS) contents stored as
@@ -69,24 +71,51 @@ func classifyXattrErr(err error) error {
 }
 
 // fileRef is a file as a system call takes it: an open descriptor, or a path if
-// there is none.
+// there is none. A symlink at the end of the path is not followed. Whoever makes
+// one out of a path from a client has to see to it that the folders on the way
+// cannot lead anywhere else; see withEntryRef.
 type fileRef struct {
 	path string
 	file *os.File
+}
+
+// withEntryRef runs fn on an entry. There are no system calls for the extended
+// attributes of a name in an open folder that every kernel has. But Linux has a
+// path for the open folder itself, and elsewhere opening the file does as well.
+func withEntryRef(e vfs.Entry, fn func(fileRef) error) error {
+	if folder, ok := vfs.FolderPath(e.Dir); ok {
+		return fn(fileRef{path: folder + e.Name})
+	}
+	f, err := e.Open(os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, syscall.EACCES) {
+		f, err = e.Open(os.O_WRONLY|syscall.O_NONBLOCK, 0) // enough to change a stream
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return fn(fileRef{file: f})
 }
 
 func (r fileRef) getxattr(name string, buf []byte) (int, error) {
 	if r.file != nil {
 		return unix.Fgetxattr(int(r.file.Fd()), name, buf)
 	}
-	return unix.Getxattr(r.path, name, buf)
+	return unix.Lgetxattr(r.path, name, buf)
 }
 
 func (r fileRef) listxattr(buf []byte) (int, error) {
 	if r.file != nil {
 		return unix.Flistxattr(int(r.file.Fd()), buf)
 	}
-	return unix.Listxattr(r.path, buf)
+	return unix.Llistxattr(r.path, buf)
+}
+
+func (r fileRef) setxattr(name string, data []byte, flags int) error {
+	if r.file != nil {
+		return classifySetxattrErr(unix.Fsetxattr(int(r.file.Fd()), name, data, flags))
+	}
+	return classifySetxattrErr(unix.Lsetxattr(r.path, name, data, flags))
 }
 
 // getxattr reads the full value of a single xattr. A missing attribute returns
@@ -121,11 +150,11 @@ func getxattr(r fileRef, name string) ([]byte, error) {
 // errXattrUnsupported.
 //
 // This exists because callers that only want a size were paying for the value:
-// getxattr issues a sizing Getxattr and then a second one that copies the whole
+// getxattr issues a sizing call and then a second one that copies the whole
 // attribute into memory. For an AAPL resource fork that is the entire fork read
 // per directory entry, per QUERY_DIRECTORY, purely to call len() on it.
 func getxattrSize(path, name string) (int, error) {
-	size, err := unix.Getxattr(path, name, nil)
+	size, err := unix.Lgetxattr(path, name, nil)
 	if err != nil {
 		if e := classifyXattrErr(err); e != nil {
 			return 0, e
@@ -138,7 +167,7 @@ func getxattrSize(path, name string) (int, error) {
 
 // streamXattrSize returns the byte length of the named stream's content on path
 // without reading the content. A stream that was never written returns
-// (0, nil) — same as readStreamXattr's (nil, nil).
+// (0, nil) — same as readStream's (nil, nil).
 func streamXattrSize(path, stream string) (int, error) {
 	return getxattrSize(path, streamXattrName(stream))
 }
@@ -170,7 +199,7 @@ const afpInfoFinderOffset = 16
 // Finder Info instead of silently reporting none.
 func readAFPFinderInfo(path string) (fi [finderInfoSize]byte, ok bool) {
 	var buf [afpInfoSize]byte
-	n, err := unix.Getxattr(path, streamXattrName(afpInfoStreamName), buf[:])
+	n, err := unix.Lgetxattr(path, streamXattrName(afpInfoStreamName), buf[:])
 	if err != nil {
 		if !errors.Is(err, unix.ERANGE) {
 			return fi, false
@@ -195,7 +224,7 @@ func readAFPFinderInfo(path string) (fi [finderInfoSize]byte, ok bool) {
 // two attributes that do not exist. buf takes the names; when it is too small,
 // or the names cannot be read, both streams may exist.
 func appleStreams(path string, buf []byte) (resourceFork, finderInfo bool) {
-	n, err := unix.Listxattr(path, buf)
+	n, err := unix.Llistxattr(path, buf)
 	if err != nil {
 		return true, true
 	}
@@ -245,42 +274,22 @@ func listXattrNames(r fileRef) ([]string, error) {
 	return names, nil
 }
 
-// readStreamXattr returns the persisted bytes for the named stream on path.
-// A stream that was never written returns (nil, nil).
-func readStreamXattr(path, stream string) ([]byte, error) {
-	return getxattr(fileRef{path: path}, streamXattrName(stream))
+// readStream returns the persisted bytes of the named stream. A stream that was
+// never written returns (nil, nil).
+func (r fileRef) readStream(stream string) ([]byte, error) {
+	return getxattr(r, streamXattrName(stream))
 }
 
-// writeStreamXattr persists data as the named stream's content. A zero-length
-// write still creates the attribute so the stream "exists".
-//
-// The write goes through a descriptor opened with O_NOFOLLOW where possible.
-// The path-based unix.Setxattr follows symlinks, so a symlink swapped in after
-// the CREATE-time ResolveSecure check would let a client's stream bytes land
-// on a file outside the share. A leaf that has become a symlink (ELOOP) is
-// refused outright; any other open failure — a file whose mode bits deny read
-// but not write, say — falls back to the path form, which is no worse than the
-// behaviour this replaced.
-func writeStreamXattr(path, stream string, data []byte) error {
-	return setStreamXattr(path, stream, data, 0)
+// writeStream persists data as the named stream's content. A zero-length write
+// still creates the attribute so the stream "exists".
+func (r fileRef) writeStream(stream string, data []byte) error {
+	return r.setxattr(streamXattrName(stream), data, 0)
 }
 
-func setStreamXattr(path, stream string, data []byte, flags int) error {
-	f, oerr := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	switch {
-	case oerr == nil:
-		defer f.Close()
-		return classifySetxattrErr(unix.Fsetxattr(int(f.Fd()), streamXattrName(stream), data, flags))
-	case errors.Is(oerr, syscall.ELOOP):
-		return oerr
-	}
-	return classifySetxattrErr(unix.Setxattr(path, streamXattrName(stream), data, flags))
-}
-
-// createStreamXattr creates the named stream, empty, and fails with EEXIST if it
-// is there already.
-func createStreamXattr(path, stream string) error {
-	return setStreamXattr(path, stream, nil, unix.XATTR_CREATE)
+// createStream creates the named stream, empty, and fails with EEXIST if it is
+// there already.
+func (r fileRef) createStream(stream string) error {
+	return r.setxattr(streamXattrName(stream), nil, unix.XATTR_CREATE)
 }
 
 // classifySetxattrErr normalizes a set-xattr failure: ENOTSUP (filesystem has
@@ -296,34 +305,35 @@ func classifySetxattrErr(err error) error {
 	return err
 }
 
-// streamExists reports whether the named stream is currently stored on path.
+// findStream reports whether the named stream is currently stored, and its size.
 //
-// readStreamXattr cannot answer this: it maps "attribute not present" to
+// readStream cannot answer this: it maps "attribute not present" to
 // (nil, nil), which is indistinguishable from a stream that exists but holds
 // zero bytes — and CREATE has to tell those apart to honour FILE_OPEN vs
 // FILE_CREATE. A filesystem without xattr support returns errXattrUnsupported;
 // no stream can exist there.
-func streamExists(path, stream string) (bool, error) {
-	_, err := unix.Getxattr(path, streamXattrName(stream), nil)
+func (r fileRef) findStream(stream string) (size int, exists bool, err error) {
+	size, err = r.getxattr(streamXattrName(stream), nil)
 	if err == nil {
-		return true, nil
+		return size, true, nil
 	}
 	if isXattrNotFound(err) {
-		return false, nil
+		return 0, false, nil
 	}
 	if errors.Is(err, unix.ENOTSUP) {
-		return false, errXattrUnsupported
+		return 0, false, errXattrUnsupported
 	}
-	return false, err
+	return 0, false, err
 }
 
-// removeStreamXattr deletes the named stream. A missing stream is not an error.
-func removeStreamXattr(path, stream string) error {
-	err := unix.Removexattr(path, streamXattrName(stream))
-	if e := classifyXattrErr(err); e != nil {
-		return e
+// removeStream deletes the named stream. A missing stream is not an error.
+func (r fileRef) removeStream(stream string) (err error) {
+	if r.file != nil {
+		err = unix.Fremovexattr(int(r.file.Fd()), streamXattrName(stream))
+	} else {
+		err = unix.Lremovexattr(r.path, streamXattrName(stream))
 	}
-	return nil
+	return classifyXattrErr(err)
 }
 
 // streamInfo is one enumerated alternate data stream.
@@ -368,16 +378,8 @@ type eaInfo struct {
 }
 
 // setEA persists an extended attribute under "user.<name>".
-//
-// SET_INFO runs on a handle whose file CREATE opened with O_NOFOLLOW; writing the
-// EA through that descriptor keeps the guarantee, whereas the path-based form
-// re-resolves and would follow a symlink swapped in since. Only directory
-// handles, which have no descriptor, use the path.
 func setEA(r fileRef, name string, val []byte) error {
-	if r.file != nil {
-		return classifySetxattrErr(unix.Fsetxattr(int(r.file.Fd()), eaXattrName(name), val, 0))
-	}
-	return classifySetxattrErr(unix.Setxattr(r.path, eaXattrName(name), val, 0))
+	return r.setxattr(eaXattrName(name), val, 0)
 }
 
 // listEAs enumerates user EAs on a file, EXCLUDING our internal ADS storage
