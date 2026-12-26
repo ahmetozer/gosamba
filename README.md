@@ -151,6 +151,9 @@ system_user  = "alice"    # optional: name, uid (e.g. "1000"), or uid/gid ("1000
 allow_shares = ["public"]
 ```
 
+An unknown or misspelled setting in a `[[share]]` or `[[user]]` block is an error
+at startup. In `[server]` and `[log]` it is ignored.
+
 `time_machine` and `time_machine_max_size` are described under
 [Time Machine](#time-machine).
 

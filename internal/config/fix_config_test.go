@@ -154,7 +154,7 @@ allow_shares = []
 
 // A misspelled key inside [[user]] leaves allow_shares unset, which reads as
 // "every share". That is a fail-open an operator cannot see, so unknown keys
-// in [[user]] are an error even though they are ignored everywhere else.
+// in [[user]] are an error even though they are ignored in [server] and [log].
 func TestDecodeTOML_RejectsUnknownUserKey(t *testing.T) {
 	p := writeTemp(t, `
 [[user]]
@@ -171,21 +171,42 @@ allow_share = ["media"]
 	}
 }
 
-// Unknown keys outside [[user]] stay ignored: only the security-relevant table
-// is strict.
-func TestDecodeTOML_IgnoresUnknownKeysOutsideUserTable(t *testing.T) {
+// The same for [[share]], where a misspelled read_only leaves the share writable.
+func TestDecodeTOML_RejectsUnknownShareKey(t *testing.T) {
+	for _, key := range []string{"readonly", "Read_Only", "time_machine_maxsize", "allow_shares"} {
+		p := writeTemp(t, "[[share]]\nname = \"media\"\npath = \"/srv/media\"\n"+key+" = true\n")
+		_, err := ParseFile(p)
+		if err == nil {
+			t.Errorf("%s: a misspelled key in [[share]] must be rejected, not silently ignored", key)
+		} else if !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "line 4") {
+			t.Errorf("error should name the offending key %s and its line, got: %v", key, err)
+		}
+	}
+}
+
+// With single brackets the whole share or user was ignored.
+func TestDecodeTOML_RejectsSingleBrackets(t *testing.T) {
+	for _, table := range []string{"share", "user"} {
+		_, err := ParseFile(writeTemp(t, "["+table+"]\nname = \"x\"\n"))
+		if err == nil || !strings.Contains(err.Error(), "[["+table+"]]") {
+			t.Errorf("[%s]: got %v, want an error with the right spelling", table, err)
+		}
+	}
+}
+
+// Unknown keys elsewhere stay ignored: only the security-relevant tables are
+// strict.
+func TestDecodeTOML_IgnoresUnknownKeysOutsideShareAndUser(t *testing.T) {
 	p := writeTemp(t, `
 [server]
 listen = ":1445"
 future_option = "whatever"
 
-[[share]]
-name = "media"
-path = "/srv/media"
-unknown_share_key = true
+[log]
+future_option = true
 `)
 	if _, err := ParseFile(p); err != nil {
-		t.Fatalf("unknown keys outside [[user]] should still be ignored: %v", err)
+		t.Fatalf("unknown keys in [server] and [log] should still be ignored: %v", err)
 	}
 }
 
