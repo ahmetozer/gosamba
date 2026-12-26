@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -479,6 +481,44 @@ func TestFileOps_DeleteOnCloseSucceeds(t *testing.T) {
 }
 
 // --- finding 6: statusFromErr collapsed every errno to INTERNAL_ERROR -----
+
+// TestFileOps_FlushFailureIsReported proves a failed sync reaches the client. It
+// used to be dropped, and a client told SUCCESS believes its data is on disk.
+// A pipe stands in for the failing disk: it cannot be synced.
+func TestFileOps_FlushFailureIsReported(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	good, err := os.Create(filepath.Join(t.TempDir(), "good.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer good.Close()
+
+	d := &Dispatcher{Sessions: NewSessionTable(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	sess := &Session{}
+	flush := func(id byte, f *os.File) smb2.Status {
+		o := &Open{FileID: [16]byte{id}, Path: f.Name(), File: f}
+		sess.AddOpen(o)
+		body := make([]byte, 24)
+		binary.LittleEndian.PutUint16(body, 24)
+		copy(body[8:], o.FileID[:])
+		var buf bytes.Buffer
+		if !d.handleFlush(&buf, smb2.Header{Command: smb2.CommandFlush}, body, sess) {
+			t.Fatal("handleFlush returned false")
+		}
+		return frameStatus(t, &buf)
+	}
+	if got := flush(1, good); got != smb2.StatusSuccess {
+		t.Errorf("FLUSH = 0x%08X, want SUCCESS", uint32(got))
+	}
+	if got := flush(2, w); got == smb2.StatusSuccess {
+		t.Error("FLUSH reported SUCCESS although the sync failed")
+	}
+}
 
 // TestFileOps_StatusFromErrno proves the errno→NTSTATUS mapping. A full disk
 // reported as STATUS_INTERNAL_ERROR makes clients retry forever instead of

@@ -1908,7 +1908,13 @@ func (d *Dispatcher) handleFlush(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		return true
 	}
 	if open.File != nil {
-		_ = open.File.Sync()
+		// A client that is told SUCCESS drops its own copy of the data, so a
+		// failed sync has to reach it.
+		if err := open.File.Sync(); err != nil {
+			d.Log.Warn("flush failed", "path", open.Path, "err", err)
+			d.respondError(rw, hdr, statusFromErr(err), sess)
+			return true
+		}
 	}
 	d.respondSuccess(rw, hdr, sess, smb2.EncodeFlushResponse())
 	return true
