@@ -235,31 +235,16 @@ func releaseConnOpens(sessions *SessionTable, durable *DurableTable) {
 		// may be releasing a sibling handle. Hold the handle for its release
 		// for the same reason releaseOpens does.
 		//
-		// The descriptor test is INSIDE the hold on purpose. o.File is written
-		// by a release, under this lock; testing it before taking the lock is
-		// the anti-pattern lockOpenForMessage had to be fixed for. It is not
-		// worth a subtle argument about why this particular one would be safe.
+		// A directory can be durable too, so the table decides first and only
+		// then the descriptor, inside releaseOpen. That one also deletes what the
+		// client marked for deletion.
 		unlock := lockOpenForRelease(o)
-		if o.File == nil {
-			// No descriptor means no share-mode reservation either: only real
-			// file opens are ever registered (directories, named streams and
-			// IPC$ pipes are exempt), so there is nothing to release here.
-			unlock()
-			continue
-		}
 		if o.IsDurable && durable != nil &&
 			durable.Has(o.DurableClientGuid, o.DurableCreateGuid) {
 			durable.Detach(o.DurableClientGuid, o.DurableCreateGuid)
-			unlock()
-			continue
+		} else {
+			releaseOpen(o)
 		}
-		// This handle is gone for good.
-		sharedShareModes.release(o)
-		// Release any byte-range locks this open held before the fd
-		// closes: releaseAll's keyFor does an Fstat on the fd, which
-		// fails (and silently no-ops) once the file is closed.
-		sharedLockManager.releaseAll(o)
-		o.File.Close()
 		unlock()
 	}
 }

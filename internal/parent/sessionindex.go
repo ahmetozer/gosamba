@@ -40,7 +40,7 @@ import (
 //	5. asyncTable.mu
 //	6. DurableTable.mu
 //	7. shareModeTable.mu
-//	8. resumeKeyTable.mu, lockManager's internal mutex
+//	8. resumeKeyTable.mu, lockManager's internal mutex, the nameLocks
 //
 // Levels 3→4 is the pre-existing dispatcher nesting (lockOpenForMessage holds
 // the handle for the length of a message, and handlers then call

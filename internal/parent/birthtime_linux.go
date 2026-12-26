@@ -8,13 +8,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// birthTime returns the birth time (btime) of the file at path using statx(2)
+// birthTime returns the birth time (btime) of the file at path, or of the
+// symlink itself like the Lstat it is used next to, using statx(2)
 // with STATX_BTIME. It returns (btime, true) when the filesystem reports a
 // valid birth time, and (zero, false) when btime is unavailable (older kernels,
 // tmpfs, or filesystems that don't populate stx_btime).
 func birthTime(path string) (time.Time, bool) {
 	var stx unix.Statx_t
-	err := unix.Statx(unix.AT_FDCWD, path, unix.AT_STATX_SYNC_AS_STAT, unix.STATX_BTIME, &stx)
+	err := unix.Statx(unix.AT_FDCWD, path, unix.AT_STATX_SYNC_AS_STAT|unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BTIME, &stx)
 	if err != nil {
 		return time.Time{}, false
 	}

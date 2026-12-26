@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ahmetozer/gosamba/internal/config"
 	"github.com/ahmetozer/gosamba/internal/ntlm"
@@ -59,6 +60,15 @@ type Open struct {
 	// namePath(), so an empty LinkPath leaves every pre-existing code path
 	// working off Path exactly as before.
 	LinkPath string
+
+	// nameInfo and nameBirth describe what the name led to when CREATE opened
+	// it, for a handle whose descriptor cannot tell: a directory, a stream or a
+	// file reached through a symlink. nameInfo is nil for every other handle.
+	// A filesystem may give a new object the inode number of one just deleted, so
+	// the birth time is compared too; it is zero where there is none. See
+	// lockName.
+	nameInfo  os.FileInfo
+	nameBirth time.Time
 
 	// IsStream marks an ephemeral named-alternate-data-stream handle. macOS
 	// uses NTFS stream syntax (foo.txt:com.apple.metadata:_kMDItemUserTags:$DATA)

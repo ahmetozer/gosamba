@@ -853,6 +853,7 @@ func (d *Dispatcher) releaseOpens(opens []*Open) {
 		if o.IsDurable && d.Conn != nil && d.Conn.Durable != nil {
 			d.Conn.Durable.Remove(o.DurableClientGuid, o.DurableCreateGuid)
 		}
+		o.deleteOnRelease()
 		if o.File != nil {
 			if d.locks != nil {
 				d.locks.releaseAll(o)
@@ -1125,6 +1126,7 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 	// linkPath stays empty unless the branch below actually traverses an
 	// in-share symlink; see Open.LinkPath for why the empty case matters.
 	var linkPath string
+	var linkInfo os.FileInfo
 	if !exists && !os.IsNotExist(statErr) {
 		d.Log.Warn("create: lstat failed", "path", osPath, "err", statErr)
 		d.respondError(rw, hdr, statusFromErr(statErr), sess)
@@ -1171,7 +1173,7 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 			d.respondError(rw, hdr, statusFromErr(terr), sess)
 			return true
 		}
-		linkPath = osPath
+		linkPath, linkInfo = osPath, st
 		osPath, st, isDir = target, tst, tst.IsDir()
 	}
 
@@ -1399,6 +1401,13 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 		GrantedAccess: granted,
 		DeleteOnClose: req.CreateOptions&smb2.CreateOptDeleteOnClose != 0,
 	}
+	switch {
+	case linkPath != "":
+		open.nameInfo = linkInfo
+		open.nameBirth, _ = birthTime(linkPath)
+	case isDir:
+		open.nameInfo = st // nameBirth follows below, with the response's times
+	}
 	if !isDir {
 		// Always open RW when possible so that later SET_INFO (truncate / EOF)
 		// or rename ops on this handle don't fail with EBADF. If RW fails
@@ -1493,6 +1502,10 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 		// there is no durable entry to retire.
 		d.Log.Warn("session torn down or tree disconnected under an in-flight CREATE; releasing the handle",
 			"path", osPath, "session_id", hdr.SessionID, "tree_id", hdr.TreeID)
+		//
+		// The client only learns that its CREATE failed, so nothing may be
+		// deleted either.
+		open.DeleteOnClose = false
 		releaseOpen(open)
 		open.File = nil
 		d.respondError(rw, hdr, smb2.StatusUserSessionDeleted, sess)
@@ -1520,6 +1533,9 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 	createCtime := mtime
 	if bt, ok := birthTime(osPath); ok {
 		createCtime = filetimeFromTime(bt)
+		if isDir && linkPath == "" {
+			open.nameBirth = bt
+		}
 	}
 
 	// SMB2_CREATE_QUERY_ON_DISK_ID (QFid) wants the real POSIX identity of the
@@ -2228,6 +2244,7 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 	if open.IsDurable && d.Conn != nil && d.Conn.Durable != nil {
 		d.Conn.Durable.Remove(open.DurableClientGuid, open.DurableCreateGuid)
 	}
+	deleteErr := open.deleteOnClose()
 	if open.File != nil {
 		if d.locks != nil {
 			d.locks.releaseAll(open)
@@ -2253,11 +2270,11 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		// (and, for a file stream, the file) untouched. A stream handle never
 		// traverses a symlink either, so its LinkPath is always empty.
 		if open.DeleteOnClose {
-			if err := removeStreamXattr(open.Path, open.StreamName); err != nil && !errors.Is(err, errXattrUnsupported) {
+			if deleteErr != nil && !errors.Is(deleteErr, errXattrUnsupported) {
 				// The client asked for the stream to be gone; if it isn't,
 				// say so rather than reporting a delete that never happened.
-				d.Log.Warn("stream delete-on-close failed", "path", open.Path, "stream", open.StreamName, "err", err)
-				d.respondError(rw, hdr, statusFromErr(err), sess)
+				d.Log.Warn("stream delete-on-close failed", "path", open.Path, "stream", open.StreamName, "err", deleteErr)
+				d.respondError(rw, hdr, statusFromErr(deleteErr), sess)
 				return true
 			}
 		} else if open.streamSynthetic && !open.streamWritten {
@@ -2297,42 +2314,15 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		d.respondSuccess(rw, hdr, sess, smb2.EncodeCloseResponse(resp))
 		return true
 	}
-	deleted := false
-	if open.DeleteOnClose {
-		// Delete the NAME this handle was opened under, which for a handle that
-		// reached its file through an in-share symlink is the link and not the
-		// target (see Open.LinkPath). Unlinking open.Path here is what made
-		// deleting a symlink over SMB delete the file it pointed at — and, for a
-		// link to a directory, delete the directory and everything in it.
-		victim := open.namePath()
-		// Never let DELETE_ON_CLOSE on the tree root remove the shared
-		// directory itself — that would take the whole share offline. The
-		// refusal has to be visible: a SUCCESS here would tell the client the
-		// share directory is gone when it is not.
-		//
-		// Testing the name rather than open.Path is what keeps a symlink
-		// pointing AT the share root deletable: removing that link does not
-		// touch the shared directory, so there is nothing to refuse.
-		if open.Tree != nil && open.Tree.Share.Path != "" &&
-			filepath.Clean(victim) == filepath.Clean(open.Tree.Share.Path) {
-			d.Log.Warn("refusing delete-on-close of the share root", "path", victim)
-			d.respondError(rw, hdr, smb2.StatusAccessDenied, sess)
-			return true
-		}
+	if deleteErr != nil {
 		// A failed unlink must not be reported as a successful CLOSE: the
 		// client (rclone especially) records the file as deleted and never
 		// retries, while the file is still on disk. Surface the real reason —
 		// STATUS_DIRECTORY_NOT_EMPTY for a populated directory, ACCESS_DENIED
 		// for a sticky/read-only parent, and so on.
-		//
-		// An already-vanished path is not an error: the client's intent (the
-		// name is gone) holds either way.
-		if err := os.Remove(victim); err != nil && !os.IsNotExist(err) {
-			d.Log.Warn("delete-on-close failed", "path", victim, "err", err)
-			d.respondError(rw, hdr, statusFromErr(err), sess)
-			return true
-		}
-		deleted = true
+		d.Log.Warn("delete-on-close failed", "path", open.namePath(), "err", deleteErr)
+		d.respondError(rw, hdr, statusFromErr(deleteErr), sess)
+		return true
 	}
 	// A handle whose name was just removed has no attributes to echo. This used
 	// to fall out of the Lstat below failing, which is no longer guaranteed: when
@@ -2342,7 +2332,7 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 	// closeAttribsUsable keep POSTQUERY_ATTRIB off, which is exactly what
 	// happened for every non-symlink delete before.
 	var st os.FileInfo
-	if !deleted {
+	if !open.DeleteOnClose {
 		st, _ = os.Lstat(open.Path)
 	}
 	resp := smb2.CloseResponse{}

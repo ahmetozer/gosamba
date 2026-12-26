@@ -117,7 +117,8 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 	// stream removes only the backing xattr — it returns before the unlink that
 	// serves ordinary handles. Path containment is unaffected: it is enforced by
 	// ResolveSecureNorm above, not by the vnode type.
-	if _, statErr := os.Lstat(osPath); statErr != nil {
+	baseInfo, statErr := os.Lstat(osPath)
+	if statErr != nil {
 		// Map missing/permission/traversal to OBJECT_NAME_NOT_FOUND so the
 		// client doesn't retry.
 		d.respondError(rw, hdr, smb2.StatusObjectNameNotFound, sess)
@@ -198,7 +199,9 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 		IsStream:      true,
 		StreamName:    streamName,
 		GrantedAccess: maxAccess,
+		nameInfo:      baseInfo,
 	}
+	open.nameBirth, _ = birthTime(osPath)
 	// Load any previously persisted stream content so READ returns it. A stream
 	// that was never written (or a filesystem without xattr support) yields an
 	// empty buffer; writes still accumulate and get flushed at CLOSE.

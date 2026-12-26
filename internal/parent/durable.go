@@ -234,8 +234,9 @@ func (e *durableEntry) expired(now time.Time) bool {
 	return !e.attached() && now.After(e.deadline)
 }
 
-// releaseOpen gives up an abandoned durable open: it releases the byte-range
-// locks the open still holds and closes its descriptor. Nothing else can reach
+// releaseOpen gives up an abandoned open: it deletes the file if the client asked
+// for that, releases the byte-range locks the open still holds and closes its
+// descriptor. Nothing else can reach
 // the open once it has left the table, so skipping either step leaks a kernel
 // fd and (on darwin) an entry in the process-global lock table forever.
 //
@@ -247,6 +248,7 @@ func releaseOpen(o *Open) {
 	}
 	// The handle is gone for good, so its share-mode reservation goes with it.
 	sharedShareModes.release(o)
+	o.deleteOnRelease()
 	if o.File == nil {
 		return
 	}

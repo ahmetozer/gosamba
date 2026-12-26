@@ -397,3 +397,11 @@ func TestFix_ReconnectKeepsTheOriginalOpen(t *testing.T) {
 		})
 	}
 }
+
+// buildDH2Q asks for a durable handle with the CreateGuid buildDH2C reclaims.
+func buildDH2Q(timeout time.Duration) smb2.CreateContext {
+	data := make([]byte, 32)
+	binary.LittleEndian.PutUint32(data, uint32(timeout/time.Millisecond))
+	data[16] = 0x9E
+	return smb2.CreateContext{Name: tagDH2Q, Data: data}
+}

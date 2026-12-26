@@ -192,7 +192,7 @@ func TestClose_PostQueryAttribNotEchoedAfterDeleteOnClose(t *testing.T) {
 	}
 	d, sess, tree := newTestDispatcher(t, shareDir)
 
-	r := closeOpenWithFlags(t, d, sess, &Open{Path: victim, Tree: tree, DeleteOnClose: true}, smb2.CloseFlagPostQueryAttrib)
+	r := closeOpenWithFlags(t, d, sess, named(&Open{Path: victim, Tree: tree, DeleteOnClose: true}), smb2.CloseFlagPostQueryAttrib)
 
 	if r.Flags&smb2.CloseFlagPostQueryAttrib != 0 {
 		t.Fatalf("POSTQUERY_ATTRIB echoed for a deleted file: %+v", r)

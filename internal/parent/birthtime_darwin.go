@@ -8,12 +8,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// birthTime returns the file's creation time via stat(2) st_birthtimespec,
+// birthTime returns the file's creation time via lstat(2) st_birthtimespec,
 // which APFS and HFS+ populate natively. golang.org/x/sys/unix exposes the
 // field as Stat_t.Btim (a unix.Timespec) on darwin.
 func birthTime(path string) (time.Time, bool) {
 	var st unix.Stat_t
-	if err := unix.Stat(path, &st); err != nil {
+	if err := unix.Lstat(path, &st); err != nil {
 		return time.Time{}, false
 	}
 	bt := st.Btim

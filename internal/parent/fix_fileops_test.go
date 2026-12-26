@@ -416,7 +416,7 @@ func TestFileOps_DeleteOnCloseFailureIsReported(t *testing.T) {
 	}
 	d, sess, tree := newTestDispatcher(t, shareDir)
 
-	open := &Open{Path: sub, IsDir: true, Tree: tree, DeleteOnClose: true}
+	open := named(&Open{Path: sub, IsDir: true, Tree: tree, DeleteOnClose: true})
 	if _, err := rand.Read(open.FileID[:]); err != nil {
 		t.Fatal(err)
 	}
@@ -464,7 +464,7 @@ func TestFileOps_DeleteOnCloseSucceeds(t *testing.T) {
 	}
 	d, sess, tree := newTestDispatcher(t, shareDir)
 
-	open := &Open{Path: victim, Tree: tree, DeleteOnClose: true}
+	open := named(&Open{Path: victim, Tree: tree, DeleteOnClose: true})
 	if _, err := rand.Read(open.FileID[:]); err != nil {
 		t.Fatal(err)
 	}
