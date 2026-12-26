@@ -393,3 +393,33 @@ func buildSetInfoBody(infoType, infoClass uint8, fileID [16]byte, buf []byte) []
 	copy(body[32:], buf)
 	return body
 }
+
+func TestAppleStreams(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := func(buf int, fork, info bool) {
+		t.Helper()
+		if gotFork, gotInfo := appleStreams(path, make([]byte, buf)); gotFork != fork || gotInfo != info {
+			t.Errorf("resource fork %v, Finder Info %v; want %v, %v", gotFork, gotInfo, fork, info)
+		}
+	}
+	want(1024, false, false)
+	add := func(stream string) {
+		t.Helper()
+		if err := writeStreamXattr(path, stream, []byte("x")); err != nil {
+			t.Skipf("no extended attributes here: %v", err)
+		}
+	}
+	add("com.apple.provenance")
+	add(rforkStreamName + "2") // only the exact name counts
+	want(1024, false, false)
+	add(rforkStreamName)
+	want(1024, true, false)
+	add(afpInfoStreamName)
+	want(1024, true, true)
+	want(8, true, true) // too small for the names: unknown
+	path += "-missing"
+	want(1024, true, true)
+}

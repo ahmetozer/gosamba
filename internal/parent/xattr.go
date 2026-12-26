@@ -1,6 +1,7 @@
 package parent
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"os"
@@ -165,6 +166,29 @@ func readAFPFinderInfo(path string) (fi [finderInfoSize]byte, ok bool) {
 	}
 	copy(fi[:], buf[afpInfoFinderOffset:])
 	return fi, true
+}
+
+// appleStreams reports which of the two streams that the Apple extension puts
+// into a listing path may have: the resource fork and the Finder Info. Most
+// files have neither, and asking for the names once is cheaper than asking for
+// two attributes that do not exist. buf takes the names; when it is too small,
+// or the names cannot be read, both streams may exist.
+func appleStreams(path string, buf []byte) (resourceFork, finderInfo bool) {
+	n, err := unix.Listxattr(path, buf)
+	if err != nil {
+		return true, true
+	}
+	for names := buf[:n]; len(names) > 0; {
+		name, rest, _ := bytes.Cut(names, []byte{0})
+		switch string(name) {
+		case adsXattrPrefix + rforkStreamName:
+			resourceFork = true
+		case adsXattrPrefix + afpInfoStreamName:
+			finderInfo = true
+		}
+		names = rest
+	}
+	return resourceFork, finderInfo
 }
 
 // listXattrNames enumerates all xattr names on path. A filesystem without xattr

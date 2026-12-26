@@ -2886,6 +2886,7 @@ func encodeDirEntriesLimited(open *Open, maxBytes int, infoClass uint8, limit in
 	// Start offset of the record appended most recently, so the chain is linked
 	// in constant time per record rather than by re-walking it.
 	prevStart := 0
+	var xattrNames [1024]byte
 	for i := open.dirSent; i < len(open.dirEntries) && encoded < limit; i++ {
 		ent := open.dirEntries[i]
 		name := ent.Name()
@@ -2913,11 +2914,10 @@ func encodeDirEntriesLimited(open *Open, maxBytes int, infoClass uint8, limit in
 		// re-offered on the next call, where its probes would be paid twice
 		// and used once.
 		//
-		// An AAPL entry costs ONE syscall here that it did not cost before:
-		// the getxattr that reads its Finder Info. That is irreducible — a
-		// named attribute is one read — and it is the whole point of the
-		// field. The per-file access mask adds none at all: it is derived from
-		// the stat above. BenchmarkAAPLDirListing measures both separately.
+		// An AAPL entry costs one syscall here to learn which of its two
+		// Apple streams exist, and one more for each that does. The per-file
+		// access mask adds none at all: it is derived from the stat above.
+		// BenchmarkAAPLDirListing measures the parts separately.
 		var (
 			rforkSize  uint64
 			finderInfo [16]byte
@@ -2936,7 +2936,8 @@ func encodeDirEntriesLimited(open *Open, maxBytes int, infoClass uint8, limit in
 			if granted := entryAccessMask(info, ident, readOnlyShare); granted != 0 {
 				maxAccess = granted
 			}
-			if !info.IsDir() {
+			hasFork, hasFinderInfo := appleStreams(entryPath, xattrNames[:])
+			if hasFork && !info.IsDir() {
 				// Report the AAPL resource-fork size from its backing ADS
 				// xattr. Only the length is wanted, so size the attribute
 				// rather than reading the whole fork into memory to call
@@ -2952,8 +2953,10 @@ func encodeDirEntriesLimited(open *Open, maxBytes int, infoClass uint8, limit in
 			// timer, losing type/creator, the invisible bit, label colour and
 			// date-added — and Finder can write the zeros back. An entry with
 			// no stored blob still ships zeros, which is the honest answer.
-			if raw, ok := entryFinderInfo(entryPath); ok {
-				finderInfo = compressedFinderInfo(raw)
+			if hasFinderInfo {
+				if raw, ok := entryFinderInfo(entryPath); ok {
+					finderInfo = compressedFinderInfo(raw)
+				}
 			}
 		}
 		rec := encodeDirRecordFinderInfo(name, info, infoClass, useAAPL, maxAccess, rforkSize, finderInfo)
