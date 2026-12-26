@@ -5,8 +5,9 @@
 // its own private DurableTable. Because the table is process-local, a durable
 // handle registered by one connection's worker cannot be reclaimed by a
 // subsequent reconnect that arrives on a different (new) worker process.
-// Clients will transparently re-open their handles; no data is lost, but the
-// server cannot honour the MS-SMB2 durable-reconnect guarantee in this mode.
+// The client has to open its files again, which macOS does not do for a Time
+// Machine backup; the server cannot honour the MS-SMB2 durable-reconnect
+// guarantee in this mode.
 package parent
 
 import (

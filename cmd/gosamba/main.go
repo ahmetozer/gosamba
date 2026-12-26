@@ -163,7 +163,9 @@ func run(args []string) error {
 		usePrivdrop = false
 	}
 	if usePrivdrop {
-		log.Warn("durable handle reclaim is disabled under --per-user-privdrop (each connection runs in its own worker process); clients will re-open handles after reconnect")
+		log.Warn("system_user or per_user_privdrop makes each connection run in its own process: " +
+			"open files do not survive a reconnect, and clients do not see each other's exclusive opens. " +
+			"Do not use this for Time Machine: run gosamba as the account that owns the files instead of root, without these two settings")
 	}
 
 	ln, err := net.Listen("tcp", cfg.Server.Listen)
