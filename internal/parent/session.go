@@ -105,6 +105,7 @@ type Open struct {
 	IsDurable         bool
 	DurableClientGuid [16]byte
 	DurableCreateGuid [16]byte
+	DurableTimeout    time.Duration // as granted to the client
 
 	// pipeOut buffers a queued DCE/RPC response that the next READ/IOCTL will
 	// drain. Filled by handleWrite (transactional write+read pattern is used by

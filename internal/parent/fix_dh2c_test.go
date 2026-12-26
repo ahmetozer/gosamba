@@ -405,3 +405,29 @@ func buildDH2Q(timeout time.Duration) smb2.CreateContext {
 	data[16] = 0x9E
 	return smb2.CreateContext{Name: tagDH2Q, Data: data}
 }
+
+// TestFix_ReconnectKeepsTheGrantedTimeout: after a reconnect the handle waited
+// for the server's default, not for the time the client was told.
+func TestFix_ReconnectKeepsTheGrantedTimeout(t *testing.T) {
+	f := newIdxFixture(t)
+	c := f.connect(t) // with a default of one minute
+	sess, tree := c.auth(t, 1, "alice", "test123", 0)
+	const asked = 20 * time.Second
+	o := c.createWith(t, sess, tree, "f", smb2.CreateDispositionCreate, 0, buildDH2Q(asked))
+
+	for range 2 {
+		releaseConnOpens(c.hs.h.Sessions, f.dur)
+		c = f.connect(t)
+		sess, tree = c.auth(t, 1, "alice", "test123", 0)
+		if st := c.reclaim(t, sess, tree, "f", o.FileID); st != smb2.StatusSuccess {
+			t.Fatalf("reconnect = %#x", uint32(st))
+		}
+	}
+	f.dur.mu.Lock()
+	defer f.dur.mu.Unlock()
+	for _, e := range f.dur.entries {
+		if e.timeout != asked {
+			t.Errorf("the handle waits %v after a reconnect, want %v", e.timeout, asked)
+		}
+	}
+}

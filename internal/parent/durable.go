@@ -567,13 +567,14 @@ func (d *Dispatcher) handleDurableReconnect(rw io.ReadWriter, hdr smb2.Header, s
 		d.respondError(rw, hdr, smb2.StatusUserSessionDeleted, sess)
 		return true
 	}
-	// Re-register so a subsequent drop can reclaim again. The reclaim above
+	// Re-register so a subsequent drop can reclaim again, for as long as the
+	// client was told: a reconnect grants nothing new. The reclaim above
 	// removed the entry, so the slot is normally free; it can only be taken
 	// again if a racing connection registered the same CreateGuid in between.
 	// In that case leave this open non-durable — clobbering the racer's live
 	// entry is exactly the orphaning Register refuses to do — so that teardown
 	// closes our fd instead of leaving it for a reclaim that can never happen.
-	if !d.Conn.Durable.Register(open.DurableClientGuid, open.DurableCreateGuid, open, d.Conn.DurableTimeout, tree.Share.Name, sess.User.Name) {
+	if !d.Conn.Durable.Register(open.DurableClientGuid, open.DurableCreateGuid, open, open.DurableTimeout, tree.Share.Name, sess.User.Name) {
 		open.IsDurable = false
 		d.Log.Warn("durable handle re-registration refused after reconnect; handle is not reclaimable",
 			"path", open.Path, "share", tree.Share.Name)
@@ -699,6 +700,7 @@ func (d *Dispatcher) applyDurableAndLease(open *Open, dq durableRequest, lr leas
 			open.IsDurable = true
 			open.DurableClientGuid = clientGuid
 			open.DurableCreateGuid = createGuid
+			open.DurableTimeout = timeout
 
 			if dq.v2 {
 				ctxs = append(ctxs, smb2.CreateContext{
