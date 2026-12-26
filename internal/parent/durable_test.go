@@ -67,12 +67,11 @@ func TestDurableTable_Expire(t *testing.T) {
 	var cg, a, b [16]byte
 	a[0] = 1
 	b[0] = 2
-	tbl.Register(cg, a, &Open{}, 5*time.Millisecond, "share", "alice")
+	tbl.Register(cg, a, &Open{}, time.Minute, "share", "alice")
 	tbl.Register(cg, b, &Open{}, time.Hour, "share", "alice")
 	tbl.Detach(cg, a)
 	tbl.Detach(cg, b)
-	time.Sleep(15 * time.Millisecond)
-	if n := tbl.Expire(time.Now()); n != 1 {
+	if n := tbl.Expire(time.Now().Add(2 * time.Minute)); n != 1 {
 		t.Fatalf("Expire evicted %d, want 1", n)
 	}
 	if got := tbl.len(); got != 1 {
@@ -408,12 +407,12 @@ func TestDurableTable_ExpireClosesFd(t *testing.T) {
 	}
 	open := &Open{File: f}
 
-	// Register with a 1 ms timeout so we can advance past it without sleeping.
-	tbl.Register(cg, crg, open, time.Millisecond, "share", "alice")
+	// A timeout long enough that only the call below can end the entry.
+	tbl.Register(cg, crg, open, time.Minute, "share", "alice")
 	tbl.Detach(cg, crg) // connection dropped: start the reclaim countdown
 
 	// Advance time by calling Expire with a future timestamp — no real sleep.
-	evicted := tbl.Expire(time.Now().Add(time.Second))
+	evicted := tbl.Expire(time.Now().Add(2 * time.Minute))
 	if evicted != 1 {
 		t.Fatalf("Expire evicted %d entries, want 1", evicted)
 	}

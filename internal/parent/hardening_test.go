@@ -281,7 +281,7 @@ func TestHardening_LockConflictBlocksIO(t *testing.T) {
 	}
 }
 
-// TestHardening_DurableAttachedNeverExpires proves the sweeper cannot close the
+// TestHardening_DurableAttachedNeverExpires proves expiry cannot close the
 // fd of a durable handle whose connection is still alive. Before the fix the
 // deadline started at CREATE, so a handle held open past the timeout had its
 // descriptor closed underneath the client.
@@ -289,7 +289,7 @@ func TestHardening_DurableAttachedNeverExpires(t *testing.T) {
 	tbl := NewDurableTable()
 	var cg, crg [16]byte
 	crg[0] = 0x01
-	tbl.Register(cg, crg, &Open{Path: "/in-use"}, time.Millisecond, "share", "alice")
+	tbl.Register(cg, crg, &Open{Path: "/in-use"}, time.Minute, "share", "alice")
 
 	if n := tbl.Expire(time.Now().Add(time.Hour)); n != 0 {
 		t.Errorf("Expire evicted %d attached entries, want 0 (connection still live)", n)

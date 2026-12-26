@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/ahmetozer/gosamba/internal/config"
 	"github.com/ahmetozer/gosamba/internal/discovery"
@@ -134,6 +133,7 @@ func run(args []string) error {
 		// across connections: durable-handle reclaim after a TCP reconnect will
 		// not work under --per-user-privdrop.
 		opts.Durable = parent.NewDurableTable()
+		defer opts.Durable.Close()
 		opts.DurableTimeout = cfg.Server.DurableTimeout
 		// Likewise the session index: one worker process serves exactly one
 		// connection, so "server-scoped" and "connection-scoped" are the same
@@ -217,9 +217,7 @@ func run(args []string) error {
 	// One server-scoped durable-handle table, shared across every connection so
 	// durable opens survive a dropped TCP connection and can be reclaimed.
 	durable := parent.NewDurableTable()
-	// Sweep expired durable entries every 30 s so abandoned handles don't leak
-	// fds indefinitely. The sweeper stops when the server context is cancelled.
-	durable.StartSweeper(ctx, 30*time.Second)
+	defer durable.Close()
 
 	// One server-scoped session index, shared the same way. It is what lets a
 	// client whose own side broke reconnect on a NEW TCP connection, name its

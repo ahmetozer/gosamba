@@ -11,7 +11,6 @@
 package parent
 
 import (
-	"context"
 	"encoding/binary"
 	"io"
 	"os"
@@ -213,9 +212,13 @@ type durableEntry struct {
 	// deadline is the instant this entry stops being reclaimable. It is only
 	// meaningful once the entry is detached: while the owning connection is
 	// still alive the entry is ATTACHED and deadline is the zero time, meaning
-	// "not counting down". Starting the clock at CREATE instead would let the
-	// sweeper close the fd of a handle a live client is still using.
+	// "not counting down". Starting the clock at CREATE instead would close the
+	// fd of a handle a live client is still using.
 	deadline time.Time
+	// timer calls Expire at the deadline. A handle that waits for its client
+	// keeps its deny modes and byte-range locks, so it has to end on time: a
+	// periodic sweep would refuse other clients the file for longer.
+	timer *time.Timer
 	// timeout is how long the entry stays reclaimable after it detaches.
 	timeout   time.Duration
 	shareName string // original share name; reconnect must arrive on same share
@@ -231,7 +234,7 @@ func (e *durableEntry) attached() bool { return e.deadline.IsZero() }
 
 // expired reports whether a detached entry is past its deadline.
 func (e *durableEntry) expired(now time.Time) bool {
-	return !e.attached() && now.After(e.deadline)
+	return !e.attached() && !now.Before(e.deadline)
 }
 
 // releaseOpen gives up an abandoned open: it deletes the file if the client asked
@@ -344,6 +347,7 @@ func (t *DurableTable) Detach(clientGuid, createGuid [16]byte) {
 		return
 	}
 	e.deadline = time.Now().Add(e.timeout)
+	e.timer = time.AfterFunc(e.timeout, func() { t.Expire(time.Now()) })
 }
 
 // Reclaim returns the live open for (clientGuid, createGuid) and removes it from
@@ -421,6 +425,9 @@ func (t *DurableTable) reclaimChecked(clientGuid, createGuid [16]byte, shareName
 		return nil, false
 	}
 	delete(t.entries, k)
+	if e.timer != nil {
+		e.timer.Stop()
+	}
 	return e.open, true
 }
 
@@ -442,27 +449,6 @@ func (t *DurableTable) Has(clientGuid, createGuid [16]byte) bool {
 	return !e.expired(time.Now())
 }
 
-// StartSweeper launches a background goroutine that calls Expire at regular
-// intervals until ctx is cancelled. It should be called once after the table
-// is created.
-func (t *DurableTable) StartSweeper(ctx context.Context, interval time.Duration) {
-	if t == nil {
-		return
-	}
-	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				t.Expire(time.Now())
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-}
-
 // Remove deletes the entry for (clientGuid, createGuid) — used on a clean CLOSE
 // of a durable handle (a clean close means the handle is not reclaimable).
 func (t *DurableTable) Remove(clientGuid, createGuid [16]byte) {
@@ -474,25 +460,35 @@ func (t *DurableTable) Remove(clientGuid, createGuid [16]byte) {
 	delete(t.entries, durableKey{clientGuid: clientGuid, createGuid: createGuid})
 }
 
-// Expire evicts every entry whose deadline is before now, closing the
+// Expire evicts every entry whose deadline is not after now, closing the
 // underlying file handle so we don't leak descriptors. It returns the number
 // of entries evicted.
+//
+// The handles are released outside the lock: that can delete a file, and a slow
+// disk must not keep every other client from opening durable handles.
 func (t *DurableTable) Expire(now time.Time) int {
 	if t == nil {
 		return 0
 	}
+	var expired []*Open
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	n := 0
 	for k, e := range t.entries {
 		if e.expired(now) {
-			// Release ranges first (see the equivalent comment in Reclaim).
-			releaseOpen(e.open)
 			delete(t.entries, k)
-			n++
+			expired = append(expired, e.open)
 		}
 	}
-	return n
+	t.mu.Unlock()
+	for _, o := range expired {
+		releaseOpen(o)
+	}
+	return len(expired)
+}
+
+// Close ends every handle that waits for its client. No client can reclaim one
+// once the process is gone, and a file marked for deletion would stay.
+func (t *DurableTable) Close() {
+	t.Expire(time.Now().Add(1<<63 - 1))
 }
 
 // len reports the current entry count (test helper).

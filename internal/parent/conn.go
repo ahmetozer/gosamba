@@ -203,7 +203,7 @@ func frameNeedsSerialExecution(frame []byte) bool {
 // and a handle awaiting reclaim is still an open for the purposes of the
 // sharing-access check (MS-SMB2 §3.3.5.9), so it keeps its deny mode until the
 // durable entry expires. Detach starts that countdown — until now the entry was
-// attached to this (live) connection and could not expire, so the sweeper could
+// attached to this (live) connection and could not expire, so its timer could
 // never close an fd still in use.
 //
 // This is the connection-teardown arm of handle disposal; the others are
