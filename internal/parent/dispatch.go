@@ -864,6 +864,36 @@ func (d *Dispatcher) releaseOpens(opens []*Open) {
 	}
 }
 
+// detachDurableOpens takes the durable handles out of opens and leaves them in
+// the durable table, reclaimable from now on, as if their connection had
+// dropped. It returns the other handles, which the caller still has to release.
+//
+// Each handle is held while it detaches, so a request still running on it ends
+// first. Its parked requests are cancelled under the same hold: afterwards none
+// can be added, because the session no longer has the handle, and a blocking
+// LOCK that wakes up later sees the cancel before it touches the handle.
+func (d *Dispatcher) detachDurableOpens(opens []*Open) []*Open {
+	if d.Conn == nil || d.Conn.Durable == nil {
+		return opens
+	}
+	var rest []*Open
+	for _, o := range opens {
+		if o == nil {
+			continue
+		}
+		unlock := lockOpenForRelease(o)
+		if o.IsDurable && d.Conn.Durable.Has(o.DurableClientGuid, o.DurableCreateGuid) {
+			d.cancelNotifiesForOpens([]*Open{o})
+			d.Conn.resumeKeys.release(o)
+			d.Conn.Durable.Detach(o.DurableClientGuid, o.DurableCreateGuid)
+		} else {
+			rest = append(rest, o)
+		}
+		unlock()
+	}
+	return rest
+}
+
 // lockOpenForRelease takes o's per-handle lock so the release that follows does
 // not run underneath a request still using the descriptor, and returns the
 // matching unlock.

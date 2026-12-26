@@ -358,12 +358,6 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 	// reconnect and reclaim them; ordinary (non-durable) opens must be closed
 	// to release kernel fds.
 	defer func() {
-		// Leave the server-scoped index first. From here on this connection can
-		// serve nothing, so an entry still pointing at it could only send a
-		// reconnect's teardown into a connection that is already disposing of
-		// the same handles. Both paths are safe against each other (the session
-		// map decides who releases what), but the narrower window is free.
-		index.unregisterHost(host)
 		// Wait for every frame still executing. Disposing of handles below
 		// closes descriptors those frames are reading and writing through.
 		pool.drain()
@@ -381,6 +375,13 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 		// even the durable opens deliberately left alive just below.
 		conn.resumeKeys.clear()
 		releaseConnOpens(sessions, opts.Durable)
+		// Leave the server-scoped index last. A client can be back before the
+		// frames above have finished, and it may only reclaim its durable
+		// handles once they are detached. While the sessions are still in the
+		// index its SESSION_SETUP finds the old one and waits for its handles.
+		// Both paths are safe against each other: the session map decides who
+		// releases what.
+		index.unregisterHost(host)
 	}()
 	ssHandler := &SessionSetupHandler{
 		Conn:              conn,

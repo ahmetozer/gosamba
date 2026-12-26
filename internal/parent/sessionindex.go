@@ -123,10 +123,15 @@ func (h *sessionHost) clientGuid() [16]byte {
 //     the dispatcher holds for the length of every message naming that handle —
 //     so an in-flight request finishes before its descriptor is closed.
 //
+// With keepDurable the durable handles are detached instead of released: the
+// client that is replacing this session reclaims them next, exactly as it would
+// had the server noticed the lost connection first (MS-SMB2 §3.3.5.5.3 ends the
+// old session the same way as a lost connection).
+//
 // Step 1 still comes first, for the client rather than for safety: it is what
 // makes the owner answer STATUS_USER_SESSION_DELETED instead of serving a
 // session the server has decided is over.
-func (h *sessionHost) closeSession(s *Session) {
+func (h *sessionHost) closeSession(s *Session, keepDurable bool) {
 	if h == nil || s == nil {
 		return
 	}
@@ -135,6 +140,9 @@ func (h *sessionHost) closeSession(s *Session) {
 	}
 	opens := s.TakeAllOpens()
 	if h.disp != nil {
+		if keepDurable {
+			opens = h.disp.detachDurableOpens(opens)
+		}
 		h.disp.releaseOpens(opens)
 		return
 	}
@@ -202,7 +210,7 @@ func (idx *SessionIndex) unregister(id uint64) {
 }
 
 // unregisterHost drops every session owned by one connection. Called from that
-// connection's teardown, before it disposes of its own handles.
+// connection's teardown, after it has disposed of its own handles.
 //
 // It is a linear scan rather than a second host-keyed map on purpose: two maps
 // can drift out of sync and one of them would then keep a dead connection
@@ -281,7 +289,10 @@ func (idx *SessionIndex) supersede(prevID uint64, by *Session, byGuid [16]byte, 
 	delete(idx.byID, prevID)
 	idx.mu.Unlock()
 
-	e.host.closeSession(e.sess)
+	// A durable handle can only be reclaimed under the ClientGuid it was opened
+	// with. A client that came back with another one would just be locked out of
+	// its own files until the handles expire.
+	e.host.closeSession(e.sess, e.host.clientGuid() == byGuid)
 	if log != nil {
 		log.Info("closed previous session on reconnect",
 			"previous_session_id", prevID, "session_id", by.ID, "smb_user", by.User.Name)

@@ -276,11 +276,12 @@ func NewDurableTable() *DurableTable {
 // Register reports whether the open is now durable. It returns false — leaving
 // the table untouched — when the key is already held by an entry that is still
 // ATTACHED to a live connection, i.e. the client reused a CreateGuid that is
-// currently in use. Overwriting that entry would orphan the previous open: the
-// map slot is the only reference to it, so its descriptor could never be closed
-// and its byte-range locks would stay held for the life of the process. The
-// CREATE that triggered this still succeeds; it just does not get a durable
-// grant, and a caller that sees false must not mark the open durable.
+// currently in use, or that belongs to another user. Overwriting that entry
+// would orphan the previous open: the map slot is the only reference to it, so
+// its descriptor could never be closed and its byte-range locks would stay
+// held for the life of the process. The CREATE that triggered this still
+// succeeds; it just does not get a durable grant, and a caller that sees false
+// must not mark the open durable.
 //
 // A DETACHED entry under the same key belongs to a connection that is already
 // gone, so a fresh registration legitimately supersedes it: its locks are
@@ -308,9 +309,10 @@ func (t *DurableTable) Register(clientGuid, createGuid [16]byte, open *Open, tim
 		return false
 	}
 	if superseded {
-		if prev.attached() {
-			// A live connection is still using this handle. Refuse rather than
-			// silently clobbering (and thereby orphaning) it.
+		if prev.attached() || prev.userName != userName {
+			// A live connection is still using this handle, or it waits for a
+			// different user to come back. Refuse rather than silently
+			// clobbering (and thereby orphaning) it.
 			return false
 		}
 		releaseOpen(prev.open)
