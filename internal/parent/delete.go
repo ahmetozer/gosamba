@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"unicode/utf8"
 )
 
 // Deleting and renaming by name, and what a rename means for other handles.
@@ -63,12 +64,17 @@ func untrackName(o *Open) {
 }
 
 // moveNames gives o and every other handle on from, or on something below it, its
-// new path. The caller holds the name lock, so nobody acts on the old one.
-func (o *Open) moveNames(from, to string) {
+// new path, also if the handle has from in one of the other spellings. The caller
+// holds the name lock, so nobody acts on the old one.
+func (o *Open) moveNames(from, to string, others map[string]os.FileInfo) {
 	move := func(path *string) {
 		rest, ok := strings.CutPrefix(*path, from)
 		if ok && (rest == "" || rest[0] == filepath.Separator) {
 			*path = to + rest
+		} else if len(others) > 0 {
+			if spelled := spellingOf(*path, from); others[spelled] != nil {
+				*path = to + (*path)[len(spelled):]
+			}
 		}
 	}
 	openNames.Lock()
@@ -81,6 +87,109 @@ func (o *Open) moveNames(from, to string) {
 			move(&other.LinkPath)
 		}
 	}
+}
+
+// Many filesystems find a file by its name in other letter case or in another
+// Unicode normal form, each by rules of its own. CREATE keeps the name as the
+// client wrote it, because asking for the real one would cost every CREATE a
+// system call. So a rename looks for handles that have the name in another
+// spelling: spellingOf finds the few that come into question, and the filesystem
+// decides. A handle that is missed keeps a path that leads nowhere, or to another
+// file, which checkName notices.
+
+// lstatSpelling is indirected so that a test can pretend to have such a
+// filesystem.
+var lstatSpelling = os.Lstat
+
+// otherSpellings returns the ways other than from in which the paths of handles
+// spell from, with what they lead to. The caller holds the name lock.
+func otherSpellings(from string) map[string]os.FileInfo {
+	var found map[string]os.FileInfo
+	look := func(path string) {
+		if spelled := spellingOf(path, from); spelled != "" && spelled != from {
+			if found == nil {
+				found = make(map[string]os.FileInfo)
+			}
+			found[spelled] = nil
+		}
+	}
+	openNames.RLock()
+	for o := range openNames.opens {
+		look(o.Path)
+		if o.LinkPath != "" {
+			look(o.LinkPath)
+		}
+	}
+	openNames.RUnlock()
+	if found == nil {
+		return nil
+	}
+	want, err := lstatSpelling(from)
+	for spelled := range found {
+		now, err2 := lstatSpelling(spelled)
+		if err != nil || err2 != nil || !os.SameFile(want, now) {
+			delete(found, spelled)
+			continue
+		}
+		found[spelled] = now
+	}
+	return found
+}
+
+// dropRemaining takes out of others what still leads to the same object after the
+// rename: another hard link, or a name of which only the letter case changed.
+func dropRemaining(others map[string]os.FileInfo) {
+	for spelled, was := range others {
+		if now, err := lstatSpelling(spelled); err == nil && os.SameFile(was, now) {
+			delete(others, spelled)
+		}
+	}
+}
+
+// spellingOf returns the beginning of path that may be another spelling of name,
+// or "" if there is none. ASCII characters must agree but for their case, from the
+// start and from the end of each part of the path. Between the first and the last
+// character beyond ASCII the filesystems differ, so there it may be anything.
+func spellingOf(path, name string) string {
+	differ := func(a, b byte) bool {
+		if a == b {
+			return false
+		}
+		a, b = a|0x20, b|0x20
+		return a != b || a < 'a' || a > 'z'
+	}
+	partEnd := func(s string, i int) int {
+		if n := strings.IndexByte(s[i:], filepath.Separator); n >= 0 {
+			return i + n
+		}
+		return len(s)
+	}
+	i, j := 0, 0
+	// Mostly it is another file in the same folder.
+	if n := strings.LastIndexByte(name, filepath.Separator) + 1; strings.HasPrefix(path, name[:n]) {
+		i, j = n, n
+	}
+	for j < len(name) || i < len(path) && path[i] != filepath.Separator {
+		if i < len(path) && path[i] >= utf8.RuneSelf || j < len(name) && name[j] >= utf8.RuneSelf {
+			iEnd, jEnd := partEnd(path, i), partEnd(name, j)
+			for a, b := iEnd-1, jEnd-1; a >= i && b >= j; a, b = a-1, b-1 {
+				if path[a] >= utf8.RuneSelf || name[b] >= utf8.RuneSelf {
+					break
+				}
+				if differ(path[a], name[b]) {
+					return ""
+				}
+			}
+			i, j = iEnd, jEnd
+			continue
+		}
+		if i == len(path) || j == len(name) || differ(path[i], name[j]) {
+			return ""
+		}
+		i++
+		j++
+	}
+	return path[:i]
 }
 
 // lockName takes the lock for the object that o's name leads to and reports
@@ -247,6 +356,7 @@ func (o *Open) rename(newPath string, replace bool) error {
 		return err
 	}
 	from := o.namePath()
+	others := otherSpellings(from)
 	if replace {
 		err = os.Rename(from, newPath)
 	} else {
@@ -257,7 +367,8 @@ func (o *Open) rename(newPath string, replace bool) error {
 	}
 	// Only the name moved. A link handle keeps reading and writing the same
 	// target, and its Path stays, because that is not the name that moved.
-	o.moveNames(from, newPath)
+	dropRemaining(others)
+	o.moveNames(from, newPath, others)
 	if o.nameInfo != nil {
 		// Some FUSE filesystems derive the inode number from the path.
 		if now, err := os.Lstat(newPath); err == nil {

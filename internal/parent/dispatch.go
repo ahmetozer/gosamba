@@ -3558,7 +3558,7 @@ func encodeFsInfo(class uint8, o *Open) ([]byte, bool) {
 		return out, true
 	case smb2.FileFsVolumeInformation:
 		// CreationTime(8) + SerialNumber(4) + LabelLength(4) + Reserved(2) + Label
-		label := utf16leName(filepath.Base(o.Tree.Share.Path))
+		label := utf16leName(o.Tree.label)
 		out := make([]byte, 18+len(label))
 		binary.LittleEndian.PutUint64(out[0:], filetimeNow())
 		binary.LittleEndian.PutUint32(out[8:], 0xCAFE1337)

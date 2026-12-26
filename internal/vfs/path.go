@@ -61,9 +61,10 @@ func Resolve(root, smbPath string) (string, error) {
 // window on the leaf while still catching any escaping symlink in the parent
 // chain.
 //
-// An in-share symlink whose resolved target remains within root is allowed and
-// the lexical (un-resolved) path is returned so callers continue to see the
-// expected share-relative location. A caller that needs to OPEN such a path
+// Symlinks in the folders on the way are allowed while the path stays within
+// root, and the returned path has the real folders in their place: a folder has
+// one path then, whichever way a client took to it. A symlink as the last name is
+// returned as it is, under root. A caller that needs to OPEN such a path
 // must follow it with ResolveLink: the lexical path is the link itself, and an
 // O_NOFOLLOW open of a link fails with ELOOP.
 //
@@ -88,6 +89,8 @@ func ResolveSecure(root, smbPath string) (string, error) {
 
 // checkLinks does steps 2 to 5 of ResolveSecure.
 func checkLinks(root, lexical string) (string, error) {
+	root = filepath.Clean(root)
+
 	// Step 2: canonicalize the root itself so we have a stable prefix to
 	// compare against.
 	canonRoot, err := filepath.EvalSymlinks(root)
@@ -100,8 +103,10 @@ func checkLinks(root, lexical string) (string, error) {
 	// Step 3: find the deepest ancestor that exists on disk.
 	// We walk from lexical toward root looking for the deepest existing path.
 	checkPath := lexical
+	var info os.FileInfo
 	for {
-		_, statErr := os.Lstat(checkPath)
+		var statErr error
+		info, statErr = os.Lstat(checkPath)
 		if statErr == nil {
 			// This path exists; evaluate symlinks to get real path.
 			break
@@ -149,7 +154,18 @@ func checkLinks(root, lexical string) (string, error) {
 		return "", ErrTraversal
 	}
 
-	return lexical, nil
+	// What follows is not a link, or does not exist, so its name stays.
+	rest := lexical[len(checkPath):]
+	if info.Mode()&os.ModeSymlink != 0 && len(checkPath) > len(root) {
+		// The link itself is what the caller names, so it has to be in the
+		// share too, not only what it leads to.
+		dir, name := filepath.Split(checkPath)
+		if real, err = filepath.EvalSymlinks(dir); err != nil || !contained(canonRoot, real) {
+			return "", ErrTraversal
+		}
+		rest = string(filepath.Separator) + name + rest
+	}
+	return root + strings.TrimPrefix(real, canonRoot) + rest, nil
 }
 
 // noLinkBelow reports whether nothing on the way from root to lexical is a

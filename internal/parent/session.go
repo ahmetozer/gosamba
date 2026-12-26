@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	osuser "os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,7 +25,8 @@ import (
 // Tree is one TREE_CONNECT'd share within a Session.
 type Tree struct {
 	ID    uint32
-	Share config.ShareConfig
+	Share config.ShareConfig // Path is the real one, without symlinks
+	label string             // the volume's name, from the path as configured
 }
 
 // Open is a single open file/dir handle within a Session.
@@ -274,12 +276,26 @@ func (s *Session) SetGotEncrypted() { s.gotEncrypted.Store(true) }
 func (s *Session) GotEncrypted() bool { return s.gotEncrypted.Load() }
 
 func (s *Session) AddTree(share config.ShareConfig) *Tree {
+	label := filepath.Base(share.Path)
+	share = realShare(share)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.initTables()
-	t := &Tree{ID: s.nextTreeID.Add(1), Share: share}
+	t := &Tree{ID: s.nextTreeID.Add(1), Share: share, label: label}
 	s.trees[t.ID] = t
 	return t
+}
+
+// realShare replaces the share's path by the one without symlinks, so that every
+// file has the same path in all shares that contain it; renames depend on that.
+// A path that does not exist now stays.
+func realShare(share config.ShareConfig) config.ShareConfig {
+	if share.Path != "" { // IPC$ has none
+		if path, err := filepath.EvalSymlinks(share.Path); err == nil {
+			share.Path = path
+		}
+	}
+	return share
 }
 
 func (s *Session) GetTree(id uint32) *Tree {
