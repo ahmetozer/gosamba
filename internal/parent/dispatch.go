@@ -2077,37 +2077,9 @@ func (d *Dispatcher) handleSetInfo(rw io.ReadWriter, hdr smb2.Header, body []byt
 			d.respondError(rw, hdr, smb2.StatusAccessDenied, sess)
 			return true
 		}
-		// Lstat, not Stat, so an existing symlink at the destination is judged
-		// as an object in its own right rather than by whatever it points at.
-		// That is the same rule the rename below follows.
-		if !replace {
-			if _, err := os.Lstat(newPath); err == nil {
-				d.respondError(rw, hdr, smb2.StatusObjectNameCollision, sess)
-				return true
-			}
-		}
-		// Rename moves the NAME, so for a handle opened through an in-share
-		// symlink it moves the link and leaves the target where it is (see
-		// Open.LinkPath). Renaming open.Path here renamed the target instead,
-		// so `mv link.txt other.txt` over SMB silently renamed the real file
-		// and left the link dangling.
-		//
-		// The destination side needs no special handling and gets none:
-		// ResolveSecureNorm returns the LEXICAL path of a symlink destination
-		// and os.Rename does not follow a symlink at the destination, so
-		// renaming ONTO a link replaces the link and leaves the file that link
-		// pointed at untouched. That is rename(2), and it is the only answer
-		// consistent with the source side above.
-		if err := os.Rename(open.namePath(), newPath); err != nil {
+		if err := open.rename(newPath, replace); err != nil {
 			d.respondError(rw, hdr, statusFromErr(err), sess)
 			return true
-		}
-		// Only the name moved. A link handle keeps reading and writing the same
-		// target, so Path must not be touched — the new name is the link's.
-		if open.LinkPath != "" {
-			open.LinkPath = newPath
-		} else {
-			open.Path = newPath
 		}
 	case smb2.FileFullEaInformation:
 		// Parse the FILE_FULL_EA_INFORMATION list (MS-FSCC §2.4.15) and persist

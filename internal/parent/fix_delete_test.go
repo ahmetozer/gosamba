@@ -2,6 +2,7 @@ package parent
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -203,5 +204,99 @@ func TestFixDelete_NewerObjectSurvives(t *testing.T) {
 				t.Error("CLOSE deleted the newer object")
 			}
 		})
+	}
+}
+
+// TestFixRename_WithoutReplaceOnlyOneWins: the server looked whether the new name
+// was free and renamed afterwards, so of two clients that moved a file to one
+// name at the same time both succeeded and one file was lost.
+func TestFixRename_WithoutReplaceOnlyOneWins(t *testing.T) {
+	f := newIdxFixture(t)
+	c := f.connect(t)
+	sess, tree := c.auth(t, 1, "alice", "test123", 0)
+	dispatchers := []*Dispatcher{c.hs.disp, f.connect(t).hs.disp}
+	for i := range 300 {
+		start := make(chan struct{})
+		results := make(chan smb2.Status, 2)
+		var opens []*Open
+		for n, d := range dispatchers {
+			o := c.createWith(t, sess, tree, fmt.Sprintf("from%d-%d", n, i), smb2.CreateDispositionCreate, 0)
+			opens = append(opens, o)
+			go func() {
+				var out bytes.Buffer
+				<-start
+				d.handleSetInfo(&out, smb2.Header{Command: smb2.CommandSetInfo},
+					buildSetInfoBody(smb2.InfoTypeFile, smb2.FileRenameInformation, o.FileID,
+						buildRenameBuffer(fmt.Sprintf("to%d", i), false)), sess)
+				results <- frameStatus(t, &out)
+			}()
+		}
+		close(start)
+		x, y := <-results, <-results
+		if x != smb2.StatusSuccess {
+			x, y = y, x
+		}
+		if x != smb2.StatusSuccess || y != smb2.StatusObjectNameCollision {
+			t.Fatalf("round %d: statuses %#x and %#x, want one SUCCESS and one OBJECT_NAME_COLLISION",
+				i, uint32(x), uint32(y))
+		}
+		for _, o := range opens {
+			c.closeOpen(t, sess, o)
+		}
+	}
+}
+
+// TestFixRename_NewerFileStays: a rename through an old handle moved whatever had
+// the name by then.
+func TestFixRename_NewerFileStays(t *testing.T) {
+	f := newIdxFixture(t)
+	c := f.connect(t)
+	sess, tree := c.auth(t, 1, "alice", "test123", 0)
+	o := c.createWith(t, sess, tree, "name", smb2.CreateDispositionCreate, 0)
+	path := filepath.Join(f.dir, "name")
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("newer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if st := c.setInfo(t, sess, o, smb2.FileRenameInformation, buildRenameBuffer("moved", true)); st != smb2.StatusObjectNameNotFound {
+		t.Errorf("rename = %#x, want OBJECT_NAME_NOT_FOUND", uint32(st))
+	}
+	if !fileExists(t, path) || fileExists(t, filepath.Join(f.dir, "moved")) {
+		t.Error("the newer file was renamed")
+	}
+}
+
+// TestFixRename_RenamedDirectoryCanBeDeleted: what a handle remembers of its name
+// has to move along with it.
+func TestFixRename_RenamedDirectoryCanBeDeleted(t *testing.T) {
+	f := newIdxFixture(t)
+	c := f.connect(t)
+	sess, tree := c.auth(t, 1, "alice", "test123", 0)
+	o := c.createWith(t, sess, tree, "dir", smb2.CreateDispositionCreate, smb2.CreateOptDirectoryFile|smb2.CreateOptDeleteOnClose)
+	if st := c.setInfo(t, sess, o, smb2.FileRenameInformation, buildRenameBuffer("moved", false)); st != smb2.StatusSuccess {
+		t.Fatalf("rename = %#x", uint32(st))
+	}
+	if st := c.closeOpen(t, sess, o); st != smb2.StatusSuccess || fileExists(t, filepath.Join(f.dir, "moved")) {
+		t.Errorf("CLOSE = %#x and the directory is still there: %v", uint32(st), fileExists(t, filepath.Join(f.dir, "moved")))
+	}
+}
+
+// TestFixRename_WithoutKernelSupport covers the filesystems that cannot refuse to
+// replace.
+func TestFixRename_WithoutKernelSupport(t *testing.T) {
+	dir := t.TempDir()
+	from, to := filepath.Join(dir, "from"), filepath.Join(dir, "to")
+	for _, p := range []string{from, to} {
+		if err := os.WriteFile(p, []byte(p), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := checkedRename(from, to); statusFromErr(err) != smb2.StatusObjectNameCollision {
+		t.Errorf("rename to an existing name: %v", err)
+	}
+	if err := checkedRename(from, to+"2"); err != nil || !fileExists(t, to+"2") {
+		t.Errorf("rename to a free name: %v", err)
 	}
 }

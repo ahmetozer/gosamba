@@ -113,3 +113,62 @@ func (o *Open) deleteOnRelease() {
 		slog.Warn("delete-on-close failed", "path", o.namePath(), "err", err)
 	}
 }
+
+// rename moves the handle's name to newPath, and only replaces what is there if
+// the client said so.
+//
+// Rename moves the NAME, so for a handle opened through an in-share
+// symlink it moves the link and leaves the target where it is (see
+// Open.LinkPath). Renaming o.Path here renamed the target instead,
+// so `mv link.txt other.txt` over SMB silently renamed the real file
+// and left the link dangling.
+//
+// The destination side needs no special handling and gets none:
+// ResolveSecureNorm returns the LEXICAL path of a symlink destination
+// and rename(2) does not follow a symlink at the destination, so
+// renaming ONTO a link replaces the link and leaves the file that link
+// pointed at untouched. That is the only answer consistent with the
+// source side above.
+func (o *Open) rename(newPath string, replace bool) error {
+	unlock, err := o.lockName()
+	defer unlock()
+	if err != nil {
+		return err
+	}
+	if replace {
+		err = os.Rename(o.namePath(), newPath)
+	} else {
+		err = renameNoReplace(o.namePath(), newPath)
+	}
+	if err != nil {
+		return err
+	}
+	// Only the name moved. A link handle keeps reading and writing the same
+	// target, so Path must not be touched — the new name is the link's.
+	if o.LinkPath != "" {
+		o.LinkPath = newPath
+	} else {
+		o.Path = newPath
+	}
+	if o.nameInfo != nil {
+		// Some FUSE filesystems derive the inode number from the path.
+		if now, err := os.Lstat(newPath); err == nil {
+			o.nameInfo = now
+		}
+	}
+	return nil
+}
+
+// checkedRename is renameNoReplace for where the kernel has nothing like it. The
+// caller holds the name lock, so no other rename of this server can take the
+// name in between, only a CREATE.
+//
+// Lstat, not Stat, so an existing symlink at the destination is judged
+// as an object in its own right rather than by whatever it points at.
+// That is the same rule the rename itself follows.
+func checkedRename(from, to string) error {
+	if _, err := os.Lstat(to); err == nil {
+		return syscall.EEXIST
+	}
+	return os.Rename(from, to)
+}
