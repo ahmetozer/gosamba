@@ -77,6 +77,17 @@ func ResolveSecure(root, smbPath string) (string, error) {
 		return "", err
 	}
 
+	// Links are rare. Where there is none below root, the path cannot leave it,
+	// and checkLinks, which looks at every folder from / on twice, would only
+	// confirm that.
+	if noLinkBelow(filepath.Clean(root), lexical) {
+		return lexical, nil
+	}
+	return checkLinks(root, lexical)
+}
+
+// checkLinks does steps 2 to 5 of ResolveSecure.
+func checkLinks(root, lexical string) (string, error) {
 	// Step 2: canonicalize the root itself so we have a stable prefix to
 	// compare against.
 	canonRoot, err := filepath.EvalSymlinks(root)
@@ -139,6 +150,29 @@ func ResolveSecure(root, smbPath string) (string, error) {
 	}
 
 	return lexical, nil
+}
+
+// noLinkBelow reports whether nothing on the way from root to lexical is a
+// symlink, as far as the path exists. Then the real path of what exists is the
+// real path of root plus the same names, wherever root itself leads. Both paths
+// must be cleaned, and lexical must lie under root. Any doubt is false: a link,
+// a folder that cannot be searched, a file in the middle of the path.
+func noLinkBelow(root, lexical string) bool {
+	for end := len(root); end < len(lexical); {
+		if next := strings.IndexByte(lexical[end+1:], filepath.Separator); next >= 0 {
+			end += 1 + next
+		} else {
+			end = len(lexical)
+		}
+		info, err := os.Lstat(lexical[:end])
+		if err != nil {
+			return os.IsNotExist(err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // contained reports whether p is canonRoot itself or lies beneath it. Both must

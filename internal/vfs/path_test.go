@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/text/unicode/norm"
@@ -220,5 +221,65 @@ func TestResolveSecureNorm_NewFileDoesNotScan(t *testing.T) {
 	}
 	if *scans != 0 {
 		t.Errorf("new-file resolution read the directory %d time(s); want 0", *scans)
+	}
+}
+
+// The shortcut for paths without links must never change an answer.
+func TestResolveSecure_ShortcutAgreesWithFullCheck(t *testing.T) {
+	base := t.TempDir()
+	root, outside := filepath.Join(base, "share"), filepath.Join(base, "outside")
+	for _, d := range []string{root + "/a/b/c", root + "/locked/in", outside + "/deep"} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{root + "/file", root + "/a/b/file", outside + "/deep/secret"} {
+		if err := os.WriteFile(f, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{
+		"out": outside, "a/out": outside + "/deep", "in": "a/b", "a/up": "..", "dangling": "nowhere",
+		"a/b/abs": root + "/a", "loop": "loop", "toFile": "file", "a/parent": "../../outside", "self": ".",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(root, base+"/alias"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(base, base+"/up"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root+"/locked", 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(root+"/locked", 0o755) })
+
+	first := []string{"", "a", "a/b", "a/b/c", "file", "new", "new/new", "out", "a/out", "in", "a/up", "dangling",
+		"a/b/abs", "loop", "toFile", "a/parent", "self", "locked", "locked/in", "a/b/file"}
+	then := []string{"", "/x", "/file", "/b", "/b/file", "/deep/secret", "/secret", "/x/y", "/out", "/../file", "/" + strings.Repeat("n", 300)}
+	refused := 0
+	for _, r := range []string{root, root + "/", base + "/alias", base + "/up/share", base + "/missing", root + "/file"} {
+		for _, f := range first {
+			for _, s := range then {
+				got, gotErr := ResolveSecure(r, f+s)
+				lexical, err := Resolve(r, f+s)
+				if err != nil {
+					continue
+				}
+				want, wantErr := checkLinks(r, lexical)
+				if got != want || gotErr != wantErr {
+					t.Errorf("ResolveSecure(%q, %q) = %q, %v; the full check says %q, %v", r, f+s, got, gotErr, want, wantErr)
+				}
+				if gotErr != nil {
+					refused++
+				}
+			}
+		}
+	}
+	if refused < 50 {
+		t.Errorf("only %d paths were refused, so this proves little", refused)
 	}
 }
