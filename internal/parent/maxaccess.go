@@ -5,6 +5,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/ahmetozer/gosamba/internal/smb2"
 )
 
 // Access-mask bits (MS-DTYP §2.4.3, MS-SMB2 §2.2.13.1.1 / §2.2.13.1.2).
@@ -62,6 +64,25 @@ const (
 const accessWriteBits = accFileWriteData | accFileAppendData | accFileWriteEA |
 	accFileWriteAttributes | accFileDeleteChild | accDelete |
 	accWriteDAC | accWriteOwner
+
+// accMaximumAllowed asks for everything the object's permissions grant.
+const accMaximumAllowed uint32 = 0x02000000
+
+// What a handle must have been opened with to change data. FILE_APPEND_DATA is
+// enough for a WRITE (MS-SMB2 §3.3.5.13), but not to set the size or the
+// allocation (MS-FSA §2.1.5.15.1 and §2.1.5.15.4).
+const (
+	setSizeAccess = smb2.AccessFileWriteData | smb2.AccessGenericWrite | smb2.AccessGenericAll
+	writeAccess   = setSizeAccess | smb2.AccessFileAppendData
+)
+
+// requestedAccess resolves MAXIMUM_ALLOWED in the access a CREATE asks for.
+func requestedAccess(desired, maximal uint32) uint32 {
+	if desired&accMaximumAllowed != 0 {
+		desired |= maximal
+	}
+	return desired
+}
 
 // shareAccessCeiling returns the widest access mask a share may ever report.
 func shareAccessCeiling(readOnly bool) uint32 {

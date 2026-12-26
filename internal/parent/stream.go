@@ -199,6 +199,7 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 		IsStream:      true,
 		StreamName:    streamName,
 		GrantedAccess: maxAccess,
+		access:        requestedAccess(req.DesiredAccess, maxAccess),
 		nameInfo:      baseInfo,
 	}
 	open.nameBirth, _ = birthTime(osPath)

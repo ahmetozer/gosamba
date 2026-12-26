@@ -341,3 +341,54 @@ func TestMaxAccess_MissingPathFallsBackToCeiling(t *testing.T) {
 		t.Fatalf("read-only mask for a vanished path = %#08x, want %#08x", got, accessReadOnlyShare)
 	}
 }
+
+// TestMaxAccess_HandleOnlyWritesIfOpenedForIt: the server opens every file for
+// writing if it can, so a handle that the client opened for reading could write,
+// truncate and be the target of a server-side copy.
+func TestMaxAccess_HandleOnlyWritesIfOpenedForIt(t *testing.T) {
+	f := newIdxFixture(t)
+	c := f.connect(t)
+	sess, tree := c.auth(t, 1, "alice", "test123", 0)
+	path := filepath.Join(f.dir, "f")
+	const ok, no = smb2.StatusSuccess, smb2.StatusAccessDenied
+	size := make([]byte, 8)
+
+	for _, tc := range []struct {
+		name           string
+		access         uint32
+		write, setSize smb2.Status
+	}{
+		{"generic read", smb2.AccessGenericRead, no, no},
+		{"read data and attributes", smb2.AccessFileReadData | accFileWriteAttributes | accDelete, no, no},
+		{"append", smb2.AccessFileAppendData, ok, no},
+		{"write data", smb2.AccessFileWriteData, ok, ok},
+		{"generic write", smb2.AccessGenericWrite, ok, ok},
+		{"generic all", smb2.AccessGenericAll, ok, ok},
+		{"maximum allowed", accMaximumAllowed, ok, ok},
+	} {
+		for _, name := range []string{"f", "f:stream"} {
+			t.Run(tc.name+" "+name, func(t *testing.T) {
+				if err := os.WriteFile(path, []byte("content"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				o := c.create(t, sess, tree, name, tc.access, shareAll, nil)
+				defer c.closeOpen(t, sess, o)
+
+				var buf bytes.Buffer
+				c.hs.disp.handleWrite(&buf, smb2.Header{Command: smb2.CommandWrite},
+					buildWriteBody(o.FileID, 0, []byte("X")), sess)
+				if got := frameStatus(t, &buf); got != tc.write {
+					t.Errorf("WRITE = %#x, want %#x", uint32(got), uint32(tc.write))
+				}
+				for _, class := range []uint8{smb2.FileAllocationInformation, smb2.FileEndOfFileInformation} {
+					if got := c.setInfo(t, sess, o, class, size); got != tc.setSize {
+						t.Errorf("SET_INFO class %d = %#x, want %#x", class, uint32(got), uint32(tc.setSize))
+					}
+				}
+				if got, _ := os.ReadFile(path); tc.write == no && string(got) != "content" {
+					t.Errorf("the file holds %q now", got)
+				}
+			})
+		}
+	}
+}

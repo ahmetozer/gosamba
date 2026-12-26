@@ -439,7 +439,7 @@ func TestWriteAlloc_ExceedsMaxWriteSize(t *testing.T) {
 	tree := sess.AddTree(share)
 	var fid [16]byte
 	fid[0] = 0xB7
-	open := &Open{FileID: fid, Path: path, File: f, Tree: tree, GrantedAccess: smb2.AccessGenericWrite}
+	open := &Open{FileID: fid, Path: path, File: f, Tree: tree, access: smb2.AccessGenericWrite}
 	sess.AddOpen(open)
 
 	// One byte over the advertised maximum: refused, file untouched.

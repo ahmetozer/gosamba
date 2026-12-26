@@ -30,15 +30,11 @@ const (
 	maxCopyChunkTotal uint32 = 16 << 20 // 16 MiB per request
 )
 
-// copyChunkReadAccess / copyChunkWriteAccess are the granted-access bits a
-// handle must carry to be, respectively, the source and the target of a
-// server-side copy. The client gets no more through COPYCHUNK than it would get
-// through READ and WRITE on the same two handles.
-const (
-	copyChunkReadAccess  = smb2.AccessFileReadData | smb2.AccessGenericRead | smb2.AccessGenericAll
-	copyChunkWriteAccess = smb2.AccessFileWriteData | smb2.AccessFileAppendData |
-		smb2.AccessGenericWrite | smb2.AccessGenericAll
-)
+// copyChunkReadAccess are the granted-access bits a handle must carry to be the
+// source of a server-side copy. The target needs writeAccess. The client gets no
+// more through COPYCHUNK than it would get through READ and WRITE on the same
+// two handles.
+const copyChunkReadAccess = smb2.AccessFileReadData | smb2.AccessGenericRead | smb2.AccessGenericAll
 
 // copyChunkLimits is the SRV_COPYCHUNK_RESPONSE that accompanies every
 // STATUS_INVALID_PARAMETER refusal of a copychunk request: read against that
@@ -245,7 +241,7 @@ func (d *Dispatcher) handleCopyChunk(rw io.ReadWriter, hdr smb2.Header, req smb2
 		d.respondError(rw, hdr, smb2.StatusAccessDenied, sess)
 		return true
 	}
-	if target.GrantedAccess&copyChunkWriteAccess == 0 {
+	if target.access&writeAccess == 0 {
 		d.respondError(rw, hdr, smb2.StatusAccessDenied, sess)
 		return true
 	}

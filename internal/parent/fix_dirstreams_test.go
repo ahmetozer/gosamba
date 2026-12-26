@@ -64,7 +64,7 @@ func TestDirStream_WriteReadRoundTrip(t *testing.T) {
 
 	d, sess, tree := newTestDispatcher(t, shareDir)
 	const stream = "com.apple.metadata:_kMDItemUserTags"
-	createReq := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}
+	createReq := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}
 	hdr := smb2.Header{Command: smb2.CommandCreate}
 
 	// --- Handle 1: CREATE the stream on the directory, WRITE, CLOSE ---
@@ -337,7 +337,7 @@ func TestDirStream_ContainmentStillEnforced(t *testing.T) {
 	for _, name := range []string{"../victim", "escape", "escape/tag"} {
 		var buf bytes.Buffer
 		d.handleCreateNamedStream(&buf, hdr, sess, tree,
-			smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}, name, "tag")
+			smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}, name, "tag")
 		if got := frameStatus(t, &buf); got == smb2.StatusSuccess {
 			t.Fatalf("stream CREATE on %q escaped the share", name)
 		}
@@ -356,7 +356,7 @@ func TestDirStream_ContainmentStillEnforced(t *testing.T) {
 	// A base object that simply is not there is still OBJECT_NAME_NOT_FOUND.
 	var buf bytes.Buffer
 	d.handleCreateNamedStream(&buf, hdr, sess, tree,
-		smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}, "nosuchdir", "tag")
+		smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}, "nosuchdir", "tag")
 	if got := frameStatus(t, &buf); got != smb2.StatusObjectNameNotFound {
 		t.Fatalf("stream on a missing base = %#x, want OBJECT_NAME_NOT_FOUND", uint32(got))
 	}

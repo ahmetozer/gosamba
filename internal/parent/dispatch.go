@@ -1399,6 +1399,7 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 		IsDir:         isDir,
 		Tree:          tree,
 		GrantedAccess: granted,
+		access:        requestedAccess(req.DesiredAccess, granted),
 		DeleteOnClose: req.CreateOptions&smb2.CreateOptDeleteOnClose != 0,
 	}
 	switch {
@@ -1886,6 +1887,10 @@ func (d *Dispatcher) handleWrite(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		d.respondSuccess(rw, hdr, sess, smb2.EncodeWriteResponse(smb2.WriteResponse{Count: uint32(len(req.Data))}))
 		return true
 	}
+	if open.access&writeAccess == 0 {
+		d.respondError(rw, hdr, smb2.StatusAccessDenied, sess)
+		return true
+	}
 	if open.IsStream {
 		// Streams are held wholly in memory and persisted as an xattr, so a
 		// huge offset is both meaningless and dangerous: int(req.Offset) on a
@@ -1987,6 +1992,11 @@ func (d *Dispatcher) handleSetInfo(rw io.ReadWriter, hdr smb2.Header, body []byt
 	)
 	// Enforce read-only share: SET_INFO is always a write mutation.
 	if open.Tree != nil && open.Tree.Share.ReadOnly {
+		d.respondError(rw, hdr, smb2.StatusAccessDenied, sess)
+		return true
+	}
+	if req.InfoType == smb2.InfoTypeFile && open.access&setSizeAccess == 0 &&
+		(req.FileInfoClass == smb2.FileEndOfFileInformation || req.FileInfoClass == smb2.FileAllocationInformation) {
 		d.respondError(rw, hdr, smb2.StatusAccessDenied, sess)
 		return true
 	}

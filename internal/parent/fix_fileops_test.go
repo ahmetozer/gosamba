@@ -741,7 +741,7 @@ func TestFileOps_StreamEndOfFileCapped(t *testing.T) {
 	}
 	d, sess, tree := newTestDispatcher(t, shareDir)
 
-	open := &Open{Path: base, Tree: tree, IsStream: true, StreamName: "s", GrantedAccess: 0x001F01FF}
+	open := &Open{Path: base, Tree: tree, IsStream: true, StreamName: "s", GrantedAccess: 0x001F01FF, access: accessFileAllAccess}
 	if _, err := rand.Read(open.FileID[:]); err != nil {
 		t.Fatal(err)
 	}
@@ -867,7 +867,7 @@ func TestFileOps_SetInfoEndOfFileUsesDescriptor(t *testing.T) {
 	defer f.Close()
 
 	d, sess, tree := newTestDispatcher(t, shareDir)
-	open := &Open{Path: p, File: f, Tree: tree, GrantedAccess: 0x001F01FF}
+	open := &Open{Path: p, File: f, Tree: tree, GrantedAccess: 0x001F01FF, access: accessFileAllAccess}
 	if _, err := rand.Read(open.FileID[:]); err != nil {
 		t.Fatal(err)
 	}

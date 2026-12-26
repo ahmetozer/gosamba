@@ -158,7 +158,7 @@ func TestHardening_StreamOffsetNoPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 	rw := discardRW{}
-	d.handleCreateNamedStream(rw, smb2.Header{Command: smb2.CommandCreate}, sess, tree, smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}, "doc.txt", "s")
+	d.handleCreateNamedStream(rw, smb2.Header{Command: smb2.CommandCreate}, sess, tree, smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}, "doc.txt", "s")
 	open := sess.GetOpen(d.LastCreatedFileID)
 	if open == nil || !open.IsStream {
 		t.Fatalf("stream open not registered")
@@ -510,7 +510,7 @@ func TestHardening_StreamTruncatingDispositionClearsBuffer(t *testing.T) {
 	hdr := smb2.Header{Command: smb2.CommandCreate}
 
 	// Seed a long stream via a non-truncating open.
-	openIf := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}
+	openIf := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}
 	d.handleCreateNamedStream(rw, hdr, sess, tree, openIf, "doc.txt", "s")
 	o1 := sess.GetOpen(d.LastCreatedFileID)
 	if o1 == nil {
@@ -521,7 +521,7 @@ func TestHardening_StreamTruncatingDispositionClearsBuffer(t *testing.T) {
 	d.handleClose(rw, smb2.Header{Command: smb2.CommandClose}, buildCloseBody(o1.FileID), sess)
 
 	// Reopen with OVERWRITE_IF: the buffer must start empty, not preloaded.
-	over := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOverwriteIf}
+	over := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOverwriteIf, DesiredAccess: smb2.AccessGenericAll}
 	d.handleCreateNamedStream(rw, hdr, sess, tree, over, "doc.txt", "s")
 	o2 := sess.GetOpen(d.LastCreatedFileID)
 	if o2 == nil {

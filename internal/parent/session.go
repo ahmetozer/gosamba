@@ -93,6 +93,11 @@ type Open struct {
 	// on the handle.
 	GrantedAccess uint32
 
+	// access is what the client asked for in CREATE. GrantedAccess is no help to
+	// decide what the handle may do, because it always reports the maximum. Set
+	// once, so READ and WRITE may read it under the shared lock.
+	access uint32
+
 	// Durable handle bookkeeping. When IsDurable is set, this Open is
 	// registered in the connection's DurableTable under
 	// (DurableClientGuid, DurableCreateGuid). A clean CLOSE removes the

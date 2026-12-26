@@ -97,7 +97,7 @@ func addFileOpen(t *testing.T, sess *Session, tree *Tree, path string, flags int
 	}
 	t.Cleanup(func() { _ = f.Close() })
 	testFileIDSeq++
-	o := &Open{Path: path, File: f, Tree: tree, GrantedAccess: access}
+	o := &Open{Path: path, File: f, Tree: tree, GrantedAccess: access, access: access}
 	o.FileID[0] = testFileIDSeq
 	sess.AddOpen(o)
 	return o
@@ -603,7 +603,7 @@ func TestCopyChunk_ReadOnlyShareRefused(t *testing.T) {
 func TestCopyChunk_TargetWithoutWriteAccessRefused(t *testing.T) {
 	content := []byte("payload")
 	d, sess, src, dst, dstPath := copyChunkFixture(t, content, false)
-	dst.GrantedAccess = smb2.AccessFileReadData
+	dst.access = smb2.AccessFileReadData
 	key := resumeKeyFor(t, d, sess, src)
 
 	in := buildCopyChunkInput(key, []smb2.SrvCopyChunk{{Length: uint32(len(content))}})
@@ -763,7 +763,7 @@ func TestCopyChunk_HugeChunkCountAllocatesNothing(t *testing.T) {
 func TestCopyChunk_WriteVariantWorks(t *testing.T) {
 	content := []byte("copychunk-write payload")
 	d, sess, src, dst, dstPath := copyChunkFixture(t, content, false)
-	dst.GrantedAccess = smb2.AccessFileWriteData // write only: no read bit
+	dst.GrantedAccess, dst.access = smb2.AccessFileWriteData, smb2.AccessFileWriteData // write only: no read bit
 	key := resumeKeyFor(t, d, sess, src)
 
 	in := buildCopyChunkInput(key, []smb2.SrvCopyChunk{{Length: uint32(len(content))}})
