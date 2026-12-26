@@ -122,3 +122,36 @@ func TestNegotiate_NoCommonDialect(t *testing.T) {
 		t.Fatal("expected error for unsupported dialect")
 	}
 }
+
+// TestNegotiate_OffersLeasing: macOS requests durable handles, which Time
+// Machine depends on, only from a server that offers leasing.
+func TestNegotiate_OffersLeasing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		frame []byte
+		want  bool
+	}{
+		{"3.1.1", buildClientNegotiate311(), true},
+		{"3.0", buildClientNegotiatePre311([]smb2.Dialect{smb2.Dialect300}, 0), true},
+		{"2.1", buildClientNegotiatePre311([]smb2.Dialect{smb2.Dialect210}, 0), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, out := &bytes.Buffer{}, &bytes.Buffer{}
+			if err := transport.WriteFrame(in, tc.frame); err != nil {
+				t.Fatal(err)
+			}
+			lg := slog.New(slog.NewTextHandler(io.Discard, nil))
+			if _, err := Negotiate(&rwPipe{in: in, out: out}, NegotiatorOptions{}, lg); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := transport.ReadFrame(out, transport.MaxFrameSize)
+			if err != nil {
+				t.Fatal(err)
+			}
+			caps := smb2.Capabilities(binary.LittleEndian.Uint32(resp[smb2.HeaderSize+24:]))
+			if got := caps&smb2.CapLeasing != 0; got != tc.want {
+				t.Errorf("leasing offered: %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

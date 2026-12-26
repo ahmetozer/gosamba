@@ -149,6 +149,12 @@ func Negotiate(rw io.ReadWriter, opts NegotiatorOptions, log *slog.Logger) (*Con
 		secMode |= smb2.NegotiateSigningRequired
 	}
 	caps := smb2.CapLargeMTU
+	if sel.Dialect >= smb2.Dialect300 {
+		// macOS asks for durable handles only if the server offers leasing. No
+		// caching is ever granted: a lease request is answered with LEASE_NONE
+		// (see applyDurableAndLease).
+		caps |= smb2.CapLeasing
+	}
 	if sel.Cipher != 0 && sel.Dialect >= smb2.Dialect300 {
 		caps |= smb2.CapEncryption
 	}
