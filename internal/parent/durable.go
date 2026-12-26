@@ -657,6 +657,25 @@ func (d *Dispatcher) handleDurableReconnect(rw io.ReadWriter, hdr smb2.Header, s
 	return true
 }
 
+// maxDurableTimeout is the most a client gets by asking for it (MS-SMB2
+// §3.3.5.9.10). While the client is away, its handle keeps the file's deny modes
+// and locks, so there has to be an end.
+const maxDurableTimeout = 5 * time.Minute
+
+// grantDurableTimeout returns how long a handle stays reclaimable. configured is
+// the durable_timeout setting. It serves clients that do not ask for a time, and
+// it raises the maximum if it is above it.
+//
+// A client gets the time it asks for even if configured is less: macOS compares
+// the two when it sets up a disk for Time Machine and gives up with E2BIG if
+// they differ (SMBClient kernel/smbfs/smbfs_vnops.c, kWriteSettings).
+func grantDurableTimeout(dq durableRequest, configured time.Duration) time.Duration {
+	if !dq.v2 || dq.timeout == 0 {
+		return configured
+	}
+	return min(time.Duration(dq.timeout)*time.Millisecond, max(maxDurableTimeout, configured))
+}
+
 // applyDurableAndLease registers a fresh durable open (DH2Q/DHnQ) and appends
 // the matching response contexts plus an RqLs lease grant to baseCtxs. The
 // returned blob is the full, re-encoded create-context list for the response.
@@ -674,14 +693,7 @@ func (d *Dispatcher) applyDurableAndLease(open *Open, dq durableRequest, lr leas
 	}
 
 	if dq.present && d.Conn != nil && d.Conn.Durable != nil && d.Conn.DurableTimeout > 0 {
-		// Clamp the requested timeout to the server cap.
-		timeout := d.Conn.DurableTimeout
-		if dq.v2 && dq.timeout > 0 {
-			req := time.Duration(dq.timeout) * time.Millisecond
-			if req < timeout {
-				timeout = req
-			}
-		}
+		timeout := grantDurableTimeout(dq, d.Conn.DurableTimeout)
 		clientGuid := d.Conn.ClientGuid
 		createGuid := dq.guid
 		if !dq.v2 {

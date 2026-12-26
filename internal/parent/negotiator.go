@@ -67,7 +67,8 @@ type Connection struct {
 	// drop of the TCP connection that created it: a client reconnecting within
 	// DurableTimeout can reclaim its handle.
 	Durable *DurableTable
-	// DurableTimeout caps how long a durable handle stays reclaimable.
+	// DurableTimeout is how long a durable handle stays reclaimable if the
+	// client does not ask for a time; see grantDurableTimeout.
 	DurableTimeout time.Duration
 }
 

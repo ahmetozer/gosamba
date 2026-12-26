@@ -584,3 +584,46 @@ func TestHandleCreate_DurableReconnectWrongShareFails(t *testing.T) {
 		t.Fatalf("reclaimed FileID mismatch: got %x, want %x", resp3.FileID, firstFileID)
 	}
 }
+
+// TestDurable_GrantedTimeout: a client that asked for more than durable_timeout
+// got less without need, and macOS does not accept that for Time Machine.
+func TestDurable_GrantedTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		configured, ask, grant time.Duration
+	}{
+		{"nothing asked", time.Minute, 0, time.Minute},
+		{"less than configured", time.Minute, 20 * time.Second, 20 * time.Second},
+		{"more than configured", time.Minute, 3 * time.Minute, 3 * time.Minute},
+		{"up to the maximum", time.Minute, 5 * time.Minute, 5 * time.Minute},
+		{"more than the maximum", time.Minute, time.Hour, 5 * time.Minute},
+		{"configured above the maximum", 10 * time.Minute, 8 * time.Minute, 8 * time.Minute},
+		{"more than that", 10 * time.Minute, time.Hour, 10 * time.Minute},
+		{"nothing asked, configured above", 10 * time.Minute, 0, 10 * time.Minute},
+		{"switched off", 0, time.Minute, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newIdxFixture(t)
+			c := f.connect(t)
+			c.hs.conn.DurableTimeout = tc.configured
+			sess, tree := c.auth(t, 1, "alice", "test123", 0)
+
+			var buf bytes.Buffer
+			c.hs.disp.handleCreate(&buf, smb2.Header{Command: smb2.CommandCreate, TreeID: tree.ID},
+				buildCreateBody("f", smb2.CreateDispositionCreate, 0, smb2.AccessGenericAll,
+					smb2.EncodeCreateContexts([]smb2.CreateContext{buildDH2Q(tc.ask)})), sess)
+			_, resp, ctxs := readCreateResponse(t, &buf)
+			var told time.Duration
+			smb2.IterateCreateContexts(ctxs, func(c smb2.CreateContext) bool {
+				if eqTag(c.Name, tagDH2Q) {
+					told = time.Duration(binary.LittleEndian.Uint32(c.Data)) * time.Millisecond
+				}
+				return true
+			})
+			o := sess.GetOpen(resp.FileID)
+			if told != tc.grant || o.DurableTimeout != tc.grant {
+				t.Errorf("told the client %v and keeps the handle for %v, want %v", told, o.DurableTimeout, tc.grant)
+			}
+		})
+	}
+}

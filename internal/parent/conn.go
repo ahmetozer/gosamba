@@ -65,7 +65,8 @@ type ConnOptions struct {
 	// shared across every ServeConn so durable opens survive a dropped TCP
 	// connection. If nil, durable handles are not granted.
 	Durable *DurableTable
-	// DurableTimeout caps how long a reclaimed handle stays alive.
+	// DurableTimeout is how long a durable handle stays reclaimable if the
+	// client does not ask for a time; see grantDurableTimeout.
 	DurableTimeout time.Duration
 
 	// Sessions is the server-scoped session index, created once alongside
