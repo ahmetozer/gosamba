@@ -346,6 +346,48 @@ func TestFixSession_PreviousSessionIdEdgeCases(t *testing.T) {
 	})
 }
 
+// TestFixSession_FinishedSessionKeepsItsUser proves a second type-3 message
+// cannot change who a session belongs to. It is not signed, so anyone on the
+// network path could send one, and turning the session into a guest one also
+// switched off its signing and encryption checks.
+func TestFixSession_FinishedSessionKeepsItsUser(t *testing.T) {
+	for _, tc := range []struct{ name, user, pw string }{
+		{"guest", "", ""},
+		{"another user", "bob", "hunter2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hs := newFixCryptoHarness(t, smb2.CipherAES256GCM, fixSessionUsers())
+			hs.h.Shares = []config.ShareConfig{{Name: "guests", GuestOK: true}}
+			leg := hs.leg1(t, 1)
+			login := func(user, pw string, msgID uint64) error {
+				auth := buildAuthenticate(t, leg, user, "WORKGROUP", pw, false, nil)
+				hdr, body, frame := sessionSetupFrame(auth.secBuf, msgID, leg.sessionID)
+				_, err := hs.h.HandleSessionSetup(hs.pipe, hdr, body, frame)
+				return err
+			}
+			if err := login("alice", "test123", 2); err != nil {
+				t.Fatal(err)
+			}
+			sess := hs.h.Sessions.Get(leg.sessionID)
+			key := append([]byte(nil), sess.SigningKey...)
+
+			if err := login(tc.user, tc.pw, 3); err == nil {
+				t.Error("the second login on a finished session was accepted")
+			}
+			if sess.User.Name != "alice" || sess.IsGuest || !bytes.Equal(sess.SigningKey, key) {
+				t.Errorf("the session now belongs to %q (guest %v)", sess.User.Name, sess.IsGuest)
+			}
+
+			// Logging in again from the start keeps working: it yields a
+			// session of its own and leaves the first one alone.
+			again := fixSessionAuthenticate(t, hs, 4, "alice", "test123", 0)
+			if again == sess || hs.h.Sessions.Get(sess.ID) != sess {
+				t.Error("a new login disturbed the finished session")
+			}
+		})
+	}
+}
+
 // --- durable reclaim must not downgrade a handle ----------------------------
 
 // TestFixSession_DurableReclaimRefusesReadOnlyDowngrade is the regression test

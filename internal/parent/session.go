@@ -688,6 +688,13 @@ func (h *SessionSetupHandler) handleType3(rw io.ReadWriter, hdr smb2.Header, typ
 	if sess == nil {
 		return nil, fmt.Errorf("unknown session id %d", hdr.SessionID)
 	}
+	// A finished session keeps the identity and keys it was set up with. This
+	// message is not signed, so accepting it would let anyone on the network
+	// path turn a user's session into a guest one. A client that logs in again
+	// starts with a type-1 message, which gets a session of its own.
+	if sess.Authenticated {
+		return nil, h.failAuth(rw, hdr, fmt.Errorf("session %d is already authenticated", sess.ID))
+	}
 	auth, err := ntlm.DecodeAuthenticate(type3)
 	if err != nil {
 		return nil, fmt.Errorf("decode AUTH: %w", err)
