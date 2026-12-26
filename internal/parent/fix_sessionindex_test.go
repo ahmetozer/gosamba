@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 	"github.com/ahmetozer/gosamba/internal/config"
 	"github.com/ahmetozer/gosamba/internal/ntlm"
 	"github.com/ahmetozer/gosamba/internal/smb2"
+	"github.com/ahmetozer/gosamba/internal/smb3"
 	"github.com/ahmetozer/gosamba/internal/transport"
 )
 
@@ -1237,6 +1239,85 @@ func TestFixSessionIndex_SupersededConnectionShutsDownCleanly(t *testing.T) {
 	if after := settledGoroutines(t); after > baseGoroutines+2 {
 		t.Errorf("goroutine count %d after the connections ended, baseline %d — "+
 			"a superseded connection left goroutines behind", after, baseGoroutines)
+	}
+}
+
+// TestFixSessionIndex_EncryptedFrameStaysInItsSession proves an encrypted frame
+// can only carry messages for the session whose keys sealed it. The transform
+// header and the messages inside each name a session, and only the first was
+// checked: bob could put alice's SessionId inside a frame sealed with his own
+// keys, and because the frame was encrypted her signature was not asked for.
+func TestFixSessionIndex_EncryptedFrameStaysInItsSession(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		inner   []string // whose SessionId each member of the chain names
+		related bool
+		want    bool
+	}{
+		{"own session", []string{"bob"}, false, true},
+		{"own session, related chain", []string{"bob", "bob"}, true, true},
+		{"another session", []string{"alice"}, false, false},
+		{"another session later in the chain", []string{"bob", "alice"}, false, false},
+		{"another session in a related request", []string{"bob", "alice"}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			opts := ConnOptions{
+				MaxIOSize: 1 << 20,
+				Users:     fixSessionUsers(),
+				Shares:    []config.ShareConfig{{Name: "share", Path: dir}},
+				Sessions:  NewSessionIndex(),
+			}
+			client, done := serveConnPair(t, context.Background(), opts)
+			rc := newRawClient(t, client)
+			rc.negotiate()
+			ids, trees := map[string]uint64{}, map[string]uint32{}
+			for user, pw := range map[string]string{"alice": "test123", "bob": "hunter2"} {
+				ids[user] = rc.sessionSetup(user, pw, 0)
+				trees[user] = rc.treeConnect(ids[user], `\\srv\share`)
+			}
+
+			// Every member creates a file; the last one is what is checked.
+			var chain []byte
+			last := fmt.Sprintf("file-%d", len(tc.inner)-1)
+			for i, user := range tc.inner {
+				hdr := smb2.Header{Command: smb2.CommandCreate, CreditCharge: 1,
+					MessageID: uint64(10 + i), SessionID: ids[user], TreeID: trees[user]}
+				if tc.related && i > 0 {
+					hdr.Flags = smb2.FlagRelatedOps
+				}
+				body := buildCreateBodyShare(fmt.Sprintf("file-%d", i), smb2.CreateDispositionOpenIf, 0,
+					smb2.AccessGenericRead|smb2.AccessGenericWrite, 0, nil)
+				msg := make([]byte, (smb2.HeaderSize+len(body)+7)&^7)
+				if i < len(tc.inner)-1 {
+					hdr.NextCommand = uint32(len(msg))
+				}
+				if err := smb2.EncodeHeader(msg[:smb2.HeaderSize], hdr); err != nil {
+					t.Fatal(err)
+				}
+				copy(msg[smb2.HeaderSize:], body)
+				chain = append(chain, msg...)
+			}
+			sealed, err := smb3.EncryptTransform(uint16(smb2.CipherAES256GCM),
+				opts.Sessions.get(ids["bob"]).C2SCipherKey, ids["bob"], chain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc.sendFrame(sealed)
+
+			// Either a response arrives or the server drops the connection.
+			_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+			_, err = transport.ReadFrame(rc.br, transport.MaxFrameSize)
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal("the server neither answered nor dropped the connection")
+			}
+			client.Close()
+			<-done // its handles are gone before the next test counts them
+			_, err = os.Stat(filepath.Join(dir, last))
+			if created := err == nil; created != tc.want {
+				t.Errorf("the file was created: %v, want %v", created, tc.want)
+			}
+		})
 	}
 }
 

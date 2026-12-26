@@ -418,8 +418,11 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 	// handle" FileID, the previous member's status and the encryption decision
 	// are all per-frame, and two frames running side by side on the pool would
 	// otherwise overwrite each other's.
-	serveFrame := func(frame []byte, encrypted bool) bool {
-		fd := dispatcher.forFrame(encrypted)
+	//
+	// sealedBy is the SessionId from the transform header of an encrypted
+	// frame, and zero (never a valid SessionId) for a plaintext one.
+	serveFrame := func(frame []byte, sealedBy uint64) bool {
+		fd := dispatcher.forFrame(sealedBy != 0)
 		// The chain's responses go back as one compounded frame however the
 		// chain ends: a chain that aborts the connection still owes the client
 		// the error that aborted it.
@@ -437,6 +440,15 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 			hdr, err := smb2.DecodeHeader(frame[off : off+smb2.HeaderSize])
 			if err != nil {
 				log.Warn("bad header", "err", err, "off", off)
+				return false
+			}
+			// Decryption proved only that the sender holds the keys of the
+			// session in the transform header, and Dispatch skips the signature
+			// check because of it. So every member of the chain has to belong
+			// to that same session (MS-SMB2 §3.3.5.2.1.1).
+			if sealedBy != 0 && hdr.SessionID != sealedBy {
+				log.Warn("encrypted message names another session",
+					"session_id", hdr.SessionID, "transform_session_id", sealedBy)
 				return false
 			}
 			end := len(frame)
@@ -515,7 +527,7 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 		// stays on the read goroutine so that the frame the pool receives is
 		// always plaintext, which is what lets the check below see whether it
 		// is one of the frames that may not run concurrently.
-		var encryptResp bool
+		var sealedBy uint64
 		if smb3.IsTransform(frame) {
 			if conn.Selection.Cipher == 0 {
 				log.Warn("transform header received but no cipher negotiated")
@@ -537,14 +549,14 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 				return
 			}
 			frame = plain
-			encryptResp = true
+			sealedBy = sessID
 			sess.SetGotEncrypted()
 		}
 
 		if frameNeedsSerialExecution(frame) {
 			// Run it here, with nothing else in flight.
 			pool.drain()
-			if !serveFrame(frame, encryptResp) {
+			if !serveFrame(frame, sealedBy) {
 				return
 			}
 			continue
@@ -552,9 +564,9 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 
 		// ReadFrame hands out a fresh buffer every time, so the worker owns
 		// this frame outright and the next read cannot disturb it.
-		f, enc := frame, encryptResp
+		f, sealed := frame, sealedBy
 		pool.submit(func() {
-			if !serveFrame(f, enc) {
+			if !serveFrame(f, sealed) {
 				abort()
 			}
 		})
