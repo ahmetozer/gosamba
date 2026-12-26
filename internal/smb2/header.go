@@ -48,6 +48,7 @@ type Header struct {
 	NextCommand    uint32
 	MessageID      uint64
 	TreeID         uint32
+	AsyncID        uint64 // instead of TreeID, if Flags has FlagAsyncCommand
 	SessionID      uint64
 	Signature      [16]byte
 }
@@ -70,7 +71,11 @@ func DecodeHeader(b []byte) (Header, error) {
 	h.Flags = Flags(binary.LittleEndian.Uint32(b[16:]))
 	h.NextCommand = binary.LittleEndian.Uint32(b[20:])
 	h.MessageID = binary.LittleEndian.Uint64(b[24:])
-	h.TreeID = binary.LittleEndian.Uint32(b[36:])
+	if h.Flags&FlagAsyncCommand != 0 {
+		h.AsyncID = binary.LittleEndian.Uint64(b[32:])
+	} else {
+		h.TreeID = binary.LittleEndian.Uint32(b[36:])
+	}
 	h.SessionID = binary.LittleEndian.Uint64(b[40:])
 	copy(h.Signature[:], b[48:64])
 	return h, nil

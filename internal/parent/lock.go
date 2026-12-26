@@ -289,7 +289,7 @@ func (d *Dispatcher) startLockWait(rw io.ReadWriter, hdr smb2.Header, sess *Sess
 	// Register in the same table CHANGE_NOTIFY uses, so SMB2_CANCEL, CLOSE,
 	// TREE_DISCONNECT, LOGOFF and connection teardown all complete this
 	// request instead of leaving the client waiting on a handle that is gone.
-	reg := &notifyReg{open: open, cancel: make(chan struct{}), status: smb2.StatusCancelled}
+	reg := &notifyReg{open: open, asyncID: asyncID, cancel: make(chan struct{}), status: smb2.StatusCancelled}
 	d.registerNotify(hdr.MessageID, reg)
 	d.sendAsync(rw, hdr, sess, asyncID, smb2.StatusPending, interimLockBody)
 	go d.awaitLock(rw, hdr, sess, open, ops, asyncID, reg)

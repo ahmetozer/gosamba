@@ -60,7 +60,8 @@ type Dispatcher struct {
 	out *connWriter
 
 	// async is the connection's table of outstanding async requests
-	// (CHANGE_NOTIFY and blocking LOCK). Each entry lets CLOSE /
+	// (CHANGE_NOTIFY, blocking LOCK and a CREATE that waits out a sharing
+	// conflict). Each entry lets CLOSE /
 	// TREE_DISCONNECT / LOGOFF complete a pending request (MS-SMB2 §3.3.5.19
 	// requires STATUS_NOTIFY_CLEANUP rather than leaving the client waiting
 	// forever) and lets SMB2_CANCEL finish the original request instead of
@@ -97,12 +98,13 @@ type Dispatcher struct {
 	pending *pendingResponses
 }
 
-// notifyReg is one outstanding async request — a CHANGE_NOTIFY watch or a
-// parked blocking LOCK. cancel is closed exactly once (guarded by the async
+// notifyReg is one outstanding async request — a CHANGE_NOTIFY watch, a
+// parked blocking LOCK or a parked CREATE. cancel is closed exactly once (guarded by the async
 // table's mutex) to wake the waiting goroutine; status carries the completion
 // the canceller wants the client to see.
 type notifyReg struct {
 	open      *Open
+	asyncID   uint64 // as told to the client; 0 for a CREATE, which has none
 	cancel    chan struct{}
 	status    smb2.Status
 	cancelled bool
@@ -187,14 +189,35 @@ func (d *Dispatcher) cancelNotify(msgID uint64, status smb2.Status) bool {
 	if !ok {
 		// The request has not registered yet — its frame may still be waiting
 		// for a worker. Remember the cancel so registerNotify can apply it.
-		if len(t.preCancelled) < maxPreCancelled {
-			if t.preCancelled == nil {
-				t.preCancelled = make(map[uint64]smb2.Status)
-			}
-			t.preCancelled[msgID] = status
+		// A CANCEL that comes too late is remembered as well. So a full set is
+		// one of requests that ended long ago, and it starts again.
+		if t.preCancelled == nil || len(t.preCancelled) >= maxPreCancelled {
+			t.preCancelled = make(map[uint64]smb2.Status)
 		}
+		t.preCancelled[msgID] = status
 		return false
 	}
+	return reg.cancelLocked(status)
+}
+
+// cancelAsync is cancelNotify for a client that names the request by the AsyncId
+// of its STATUS_PENDING response. It cannot come too early: the request
+// registers before the client learns the id.
+func (d *Dispatcher) cancelAsync(asyncID uint64, status smb2.Status) bool {
+	t := d.asyncTable()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, reg := range t.regs {
+		if reg.asyncID == asyncID && asyncID != 0 {
+			return reg.cancelLocked(status)
+		}
+	}
+	return false
+}
+
+// cancelLocked completes the request unless that has happened already. The
+// caller holds the async table's lock.
+func (reg *notifyReg) cancelLocked(status smb2.Status) bool {
 	if reg.cancelled {
 		return false
 	}
@@ -525,8 +548,17 @@ func (d *Dispatcher) Dispatch(rw io.ReadWriter, hdr smb2.Header, body, frame []b
 		// the cancelled request completes with STATUS_CANCELLED instead.
 		// Replying here produced a second response for one MessageId and
 		// corrupted the client's outstanding-request table.
-		if !d.cancelNotify(hdr.MessageID, smb2.StatusCancelled) {
-			d.Log.Debug("cancel for unknown request", "msg_id", hdr.MessageID)
+		//
+		// Once a request is pending, clients name it by its AsyncId, and the
+		// MessageId of the CANCEL need not match.
+		var found bool
+		if hdr.Flags&smb2.FlagAsyncCommand != 0 {
+			found = d.cancelAsync(hdr.AsyncID, smb2.StatusCancelled)
+		} else {
+			found = d.cancelNotify(hdr.MessageID, smb2.StatusCancelled)
+		}
+		if !found {
+			d.Log.Debug("cancel for unknown request", "msg_id", hdr.MessageID, "async_id", hdr.AsyncID)
 		}
 		return true
 	case smb2.CommandOplockBreak:
@@ -1459,14 +1491,18 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 	// leave the reservation behind.
 	if shareModeApplies(open) {
 		key, keyOK := shareKeyForFd(int(open.File.Fd()))
-		if keyOK && !d.acquireShareMode(key, open, req.DesiredAccess, req.ShareAccess) {
+		status := smb2.StatusSuccess
+		if keyOK {
+			status = d.acquireShareMode(key, open, req.DesiredAccess, req.ShareAccess, hdr.MessageID)
+		}
+		if status != smb2.StatusSuccess {
 			// Refused: hand back the descriptor before answering, or the fd
 			// leaks for the life of the process.
 			open.File.Close()
 			open.File = nil
-			d.Log.Debug("create refused: sharing violation",
-				"path", osPath, "access", req.DesiredAccess, "share_access", req.ShareAccess)
-			d.respondError(rw, hdr, smb2.StatusSharingViolation, sess)
+			d.Log.Debug("create refused: sharing violation", "path", osPath,
+				"access", req.DesiredAccess, "share_access", req.ShareAccess, "status", status)
+			d.respondError(rw, hdr, status, sess)
 			return true
 		}
 	}
@@ -3697,7 +3733,7 @@ func (d *Dispatcher) handleChangeNotify(rw io.ReadWriter, hdr smb2.Header, body 
 	filter := req.CompletionFilter
 	maxOut := req.OutputBufferLength
 
-	reg := &notifyReg{open: open, cancel: make(chan struct{}), status: smb2.StatusCancelled}
+	reg := &notifyReg{open: open, asyncID: asyncID, cancel: make(chan struct{}), status: smb2.StatusCancelled}
 	d.registerNotify(hdr.MessageID, reg)
 
 	// Send STATUS_PENDING (async-format header) immediately.
