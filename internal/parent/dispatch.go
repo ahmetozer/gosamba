@@ -1001,6 +1001,10 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 		d.respondError(rw, hdr, smb2.StatusObjectNameNotFound, sess)
 		return true
 	}
+	if hdr.Flags&smb2.FlagReplayOperation != 0 && durReq.v2 && tree.Share.Path != "" &&
+		d.handleCreateReplay(rw, hdr, sess, tree, req, durReq, leaseReq) {
+		return true
+	}
 
 	// IPC$ tree: open virtual pipe handles. We support \PIPE\srvsvc (share
 	// enumeration); other pipes return OBJECT_NAME_NOT_FOUND so the client

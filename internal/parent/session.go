@@ -149,6 +149,14 @@ func (o *Open) namePath() string {
 	return o.Path
 }
 
+// stat describes the object the handle reads and writes.
+func (o *Open) stat() (os.FileInfo, error) {
+	if o.File != nil {
+		return o.File.Stat()
+	}
+	return os.Lstat(o.Path)
+}
+
 // Session holds per-SMB-session state once auth completes.
 type Session struct {
 	ID             uint64

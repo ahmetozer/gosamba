@@ -13,7 +13,6 @@ package parent
 import (
 	"encoding/binary"
 	"io"
-	"os"
 	"sync"
 	"time"
 
@@ -431,6 +430,16 @@ func (t *DurableTable) reclaimChecked(clientGuid, createGuid [16]byte, shareName
 	return e.open, true
 }
 
+// lookup returns the open registered under (clientGuid, createGuid), if any.
+func (t *DurableTable) lookup(clientGuid, createGuid [16]byte) *Open {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if e, ok := t.entries[durableKey{clientGuid: clientGuid, createGuid: createGuid}]; ok {
+		return e.open
+	}
+	return nil
+}
+
 // Has reports whether the table has a live (non-expired) entry for the given
 // (clientGuid, createGuid) pair. It is used during connection teardown to
 // distinguish durable opens (which must stay alive for reclaim) from ordinary
@@ -532,35 +541,9 @@ func (d *Dispatcher) handleDurableReconnect(rw io.ReadWriter, hdr smb2.Header, s
 	// preconditions — same share, same user, and the owning connection gone —
 	// so open is non-nil only for a legitimate reconnect.
 
-	// A reclaimed handle is the SAME open continuing, so it is moved to the new
-	// session as it is. Its descriptor, byte-range locks and share-mode
-	// reservation were never given up, so no other client can have taken them,
-	// and it stays on the file it was opened on even if another file has taken
-	// that name since. Re-opening by path would lose all of that.
-	//
-	// Held from before publication until the response is built; see the
-	// equivalent comment in handleCreate. Nothing else holds this lock for long:
-	// the session that owned the handle was emptied before the entry detached,
-	// so a request of the old connection that still waits here finds no handle.
 	open.mu.Lock()
 	defer open.mu.Unlock()
-	open.Tree = tree
-	var st os.FileInfo
-	if open.File != nil {
-		st, _ = open.File.Stat()
-	} else {
-		st, _ = os.Lstat(open.Path)
-	}
-	if !sess.AddOpen(open) {
-		// The session went away while the reclaim was running. The reclaim has
-		// already consumed the durable entry, so the handle is ours to give
-		// back — nothing else can reach it now. The re-registration below has
-		// not run, so there is no new durable entry either.
-		d.Log.Warn("session torn down under a durable reconnect; releasing the reclaimed handle",
-			"path", open.Path, "share", tree.Share.Name)
-		releaseOpen(open)
-		open.File = nil
-		d.respondError(rw, hdr, smb2.StatusUserSessionDeleted, sess)
+	if !d.adoptOpen(rw, hdr, sess, tree, open) {
 		return true
 	}
 	// Re-register so a subsequent drop can reclaim again, for as long as the
@@ -574,21 +557,6 @@ func (d *Dispatcher) handleDurableReconnect(rw io.ReadWriter, hdr smb2.Header, s
 		open.IsDurable = false
 		d.Log.Warn("durable handle re-registration refused after reconnect; handle is not reclaimable",
 			"path", open.Path, "share", tree.Share.Name)
-	}
-	d.LastCreatedFileID = open.FileID
-	d.HasLastCreated = true
-
-	attrs := uint32(smb2.FileAttrNormal)
-	var allocSize, endOfFile uint64
-	if open.IsDir {
-		attrs = smb2.FileAttrDirectory
-	} else if st != nil {
-		allocSize = uint64(st.Size())
-		endOfFile = uint64(st.Size())
-	}
-	mtime := filetimeFromTime(time.Now())
-	if st != nil {
-		mtime = filetimeFromTime(st.ModTime())
 	}
 
 	// Build the response contexts. The two reconnect versions are governed by
@@ -637,7 +605,102 @@ func (d *Dispatcher) handleDurableReconnect(rw io.ReadWriter, hdr smb2.Header, s
 		echo = append(echo, smb2.CreateContext{Name: tagDHnQ, Data: encodeDHnQResponse()})
 	}
 
-	resp := smb2.EncodeCreateResponse(smb2.CreateResponse{
+	d.respondExisting(rw, hdr, sess, open, smb2.EncodeCreateContexts(echo))
+	return true
+}
+
+// handleCreateReplay answers a CREATE that the client sends again because it
+// never saw the response (SMB2_FLAGS_REPLAY_OPERATION). The CreateGuid tells
+// which one it was. Running it a second time would refuse the client its own
+// file: FILE_CREATE finds the name taken, and the first handle's deny modes
+// refuse a second one. It returns false if the first CREATE never got here, and
+// the caller then runs it like any other.
+func (d *Dispatcher) handleCreateReplay(rw io.ReadWriter, hdr smb2.Header, sess *Session, tree *Tree, req smb2.CreateRequest, dq durableRequest, lr leaseRequest) bool {
+	if d.Conn == nil || d.Conn.Durable == nil {
+		return false
+	}
+	// Either the connection was lost along with the response, and the handle
+	// waits for its client like in a reconnect, or this session has it.
+	open, reclaimed := d.Conn.Durable.reclaimForReconnect(d.Conn.ClientGuid, dq.guid, tree.Share.Name, sess.User.Name)
+	if !reclaimed {
+		if open = d.Conn.Durable.lookup(d.Conn.ClientGuid, dq.guid); open == nil {
+			return false
+		}
+	}
+	open.mu.Lock()
+	defer open.mu.Unlock()
+	if reclaimed {
+		if !d.adoptOpen(rw, hdr, sess, tree, open) {
+			return true
+		}
+	} else if sess.GetOpen(open.FileID) != open || open.Tree.ID != tree.ID {
+		// It belongs to another session or user (MS-SMB2 §3.3.5.9.10).
+		d.respondError(rw, hdr, smb2.StatusDuplicateObjectID, sess)
+		return true
+	}
+	d.Log.Debug("create replayed", "path", open.Path, "share", tree.Share.Name)
+
+	info, _ := open.stat()
+	diskFileID, volumeID := unixInodeAndDev(info)
+	ctxs := buildCreateResponseContexts(req.CreateContexts, d.Conn, tree, open.GrantedAccess, diskFileID, volumeID)
+	// The same request gets the same grant, unless a racing connection took the
+	// slot after the reclaim; see handleDurableReconnect.
+	open.IsDurable = false
+	ctxs = d.applyDurableAndLease(open, dq, lr, ctxs, sess.User.Name)
+	d.respondExisting(rw, hdr, sess, open, ctxs)
+	return true
+}
+
+// adoptOpen moves a handle just reclaimed from the durable table to sess. The
+// caller holds open.mu until the response is built; see the equivalent comment
+// in handleCreate. Nothing else holds that lock for long: the session that owned
+// the handle was emptied before the entry detached, so a request of the old
+// connection that still waits for it finds no handle.
+//
+// A reclaimed handle is the SAME open continuing, so it is moved to the new
+// session as it is. Its descriptor, byte-range locks and share-mode
+// reservation were never given up, so no other client can have taken them,
+// and it stays on the file it was opened on even if another file has taken
+// that name since. Re-opening by path would lose all of that.
+//
+// It returns false, with the client answered, if the session is gone.
+func (d *Dispatcher) adoptOpen(rw io.Writer, hdr smb2.Header, sess *Session, tree *Tree, open *Open) bool {
+	open.Tree = tree
+	if sess.AddOpen(open) {
+		return true
+	}
+	// The session went away while the reclaim was running. The reclaim has
+	// already consumed the durable entry, so the handle is ours to give
+	// back — nothing else can reach it now, and it has not been registered
+	// again, so there is no new durable entry either.
+	d.Log.Warn("session torn down under a durable reconnect; releasing the reclaimed handle",
+		"path", open.Path, "share", tree.Share.Name)
+	releaseOpen(open)
+	open.File = nil
+	d.respondError(rw, hdr, smb2.StatusUserSessionDeleted, sess)
+	return false
+}
+
+// respondExisting answers a CREATE with a handle that exists already. The caller
+// holds open.mu.
+func (d *Dispatcher) respondExisting(rw io.Writer, hdr smb2.Header, sess *Session, open *Open, ctxs []byte) {
+	d.LastCreatedFileID = open.FileID
+	d.HasLastCreated = true
+
+	st, _ := open.stat()
+	attrs := uint32(smb2.FileAttrNormal)
+	var allocSize, endOfFile uint64
+	if open.IsDir {
+		attrs = smb2.FileAttrDirectory
+	} else if st != nil {
+		allocSize = uint64(st.Size())
+		endOfFile = uint64(st.Size())
+	}
+	mtime := filetimeFromTime(time.Now())
+	if st != nil {
+		mtime = filetimeFromTime(st.ModTime())
+	}
+	d.respondSuccess(rw, hdr, sess, smb2.EncodeCreateResponse(smb2.CreateResponse{
 		CreateAction:   smb2.CreateActionOpened,
 		CreationTime:   mtime,
 		LastAccessTime: mtime,
@@ -647,10 +710,8 @@ func (d *Dispatcher) handleDurableReconnect(rw io.ReadWriter, hdr smb2.Header, s
 		EndOfFile:      endOfFile,
 		FileAttributes: attrs,
 		FileID:         open.FileID,
-		CreateContexts: smb2.EncodeCreateContexts(echo),
-	})
-	d.respondSuccess(rw, hdr, sess, resp)
-	return true
+		CreateContexts: ctxs,
+	}))
 }
 
 // maxDurableTimeout is the most a client gets by asking for it (MS-SMB2

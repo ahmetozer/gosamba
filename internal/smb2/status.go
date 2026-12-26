@@ -44,6 +44,10 @@ const (
 	// allocate more per-session state (handles, trees) for a client.
 	StatusInsufficientResources Status = 0xC000009A
 
+	// StatusDuplicateObjectID answers a replayed CREATE whose CreateGuid names
+	// an open of another session (MS-SMB2 §3.3.5.9.10).
+	StatusDuplicateObjectID Status = 0xC000022A
+
 	// The block below exists so statusFromErr can report the *actual* POSIX
 	// failure instead of collapsing everything to STATUS_INTERNAL_ERROR.
 	// Clients branch on these: a full disk must not look like a server bug or
