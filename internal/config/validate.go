@@ -94,6 +94,18 @@ func Validate(cfg *Config) error {
 		if !st.IsDir() {
 			return fmt.Errorf("share %q: path %q is not a directory", s.Name, s.Path)
 		}
+
+		if s.TimeMachineMaxSize != 0 && !s.TimeMachine {
+			return fmt.Errorf("share %q: time_machine_max_size needs time_machine = true", s.Name)
+		}
+		if s.TimeMachine && s.ReadOnly {
+			return fmt.Errorf("share %q: time_machine needs a writable share, but read_only is set", s.Name)
+		}
+		// macOS takes a share as a backup disk only if its files stay open
+		// over a lost connection, and the server grants that for this long.
+		if s.TimeMachine && cfg.Server.DurableTimeout <= 0 {
+			return fmt.Errorf("share %q: time_machine needs a durable_timeout above zero, got %v", s.Name, cfg.Server.DurableTimeout)
+		}
 	}
 
 	// zeroHash is what a user is left with when no credential ever reached it:

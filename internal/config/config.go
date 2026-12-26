@@ -64,6 +64,13 @@ type ShareConfig struct {
 	Path     string
 	ReadOnly bool
 	GuestOK  bool
+
+	// TimeMachine marks a share that Macs back up to. Validate refuses
+	// settings that such a share cannot work with.
+	TimeMachine bool
+	// TimeMachineMaxSize is the disk size in bytes that clients are shown for
+	// the share; 0 means that of the filesystem.
+	TimeMachineMaxSize uint64
 }
 
 type UserConfig struct {

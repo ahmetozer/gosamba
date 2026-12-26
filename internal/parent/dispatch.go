@@ -3469,7 +3469,7 @@ func encodeFsInfo(class uint8, o *Open) ([]byte, bool) {
 		copy(out[18:], label)
 		return out, true
 	case smb2.FileFsSizeInformation:
-		total, avail, spu, bps := fsStats(o.Tree.Share.Path)
+		total, avail, spu, bps := shareStats(o.Tree.Share)
 		out := make([]byte, 24)
 		binary.LittleEndian.PutUint64(out[0:], total)
 		binary.LittleEndian.PutUint64(out[8:], avail)
@@ -3477,7 +3477,7 @@ func encodeFsInfo(class uint8, o *Open) ([]byte, bool) {
 		binary.LittleEndian.PutUint32(out[20:], bps)
 		return out, true
 	case smb2.FileFsFullSizeInformation:
-		total, avail, spu, bps := fsStats(o.Tree.Share.Path)
+		total, avail, spu, bps := shareStats(o.Tree.Share)
 		out := make([]byte, 32)
 		binary.LittleEndian.PutUint64(out[0:], total)
 		binary.LittleEndian.PutUint64(out[8:], avail)

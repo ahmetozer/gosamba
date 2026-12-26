@@ -251,6 +251,18 @@ func applyShareKV(sh *FileShare, key, valStr string, lineNum int) error {
 			return err
 		}
 		sh.GuestOK = b
+	case "time_machine":
+		b, err := parseBool(valStr, lineNum)
+		if err != nil {
+			return err
+		}
+		sh.TimeMachine = b
+	case "time_machine_max_size":
+		s, err := parseString(valStr, lineNum)
+		if err != nil {
+			return err
+		}
+		sh.TimeMachineMaxSize = &s
 		// unknown keys silently ignored
 	}
 	return nil

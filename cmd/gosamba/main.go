@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -163,14 +164,22 @@ func run(args []string) error {
 		usePrivdrop = false
 	}
 	if usePrivdrop {
+		timeMachine := "Do not use this for Time Machine"
+		if names := timeMachineShares(cfg.Shares); len(names) > 0 {
+			timeMachine = fmt.Sprintf("Do not use this for Time Machine, as is set for share %s", strings.Join(names, ", "))
+		}
 		log.Warn("system_user or per_user_privdrop makes each connection run in its own process: " +
 			"open files do not survive a reconnect, and clients do not see each other's exclusive opens. " +
-			"Do not use this for Time Machine: run gosamba as the account that owns the files instead of root, without these two settings")
+			timeMachine + ": run gosamba as the account that owns the files instead of root, without these two settings")
 	}
 
 	ln, err := net.Listen("tcp", cfg.Server.Listen)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.Server.Listen, err)
+	}
+	// Not with a process per connection: each of them has to measure for itself.
+	if !usePrivdrop {
+		parent.MeasureShares(cfg.Shares)
 	}
 	log.Info("listening", "addr", ln.Addr().String(), "per_user_privdrop", usePrivdrop)
 
@@ -237,6 +246,16 @@ func run(args []string) error {
 	}
 	log.Info("gosamba stopped")
 	return nil
+}
+
+// timeMachineShares returns the quoted names of the shares for Time Machine.
+func timeMachineShares(shares []config.ShareConfig) (names []string) {
+	for _, s := range shares {
+		if s.TimeMachine {
+			names = append(names, strconv.Quote(s.Name))
+		}
+	}
+	return names
 }
 
 func hasPlaintextPasswordFlag(args []string) bool {

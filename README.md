@@ -38,6 +38,8 @@ watch very large trees and want the cap to scale with it.
   access inside the share root.
 - **Per-share access control** — read-only and guest shares, with per-user
   share allow-lists.
+- **Time Machine shares** — checked settings and an optional size limit; see
+  [Time Machine](#time-machine).
 - **Per-user privilege drop** *(optional)* — serve each connection in a
   re-exec'd worker that drops to the authenticated user's uid/gid (requires
   root).
@@ -149,6 +151,9 @@ system_user  = "alice"    # optional: name, uid (e.g. "1000"), or uid/gid ("1000
 allow_shares = ["public"]
 ```
 
+`time_machine` and `time_machine_max_size` are described under
+[Time Machine](#time-machine).
+
 Generate an `nt_hash` from a password with the built-in `hash` subcommand:
 
 ```sh
@@ -163,6 +168,34 @@ sudo ./gosamba -c /etc/gosamba.toml
 ```
 
 Flags and the config file can be combined — explicit flags override file values.
+
+### Time Machine
+
+Set `time_machine` on a share that Macs back up to:
+
+```toml
+[[share]]
+name                  = "backup"
+path                  = "/srv/backup"
+time_machine          = true
+time_machine_max_size = "300G"   # optional
+```
+
+- `time_machine = true` makes the server refuse to start with settings that
+  backups cannot work with: `read_only = true`, or a `durable_timeout` of zero.
+  It also warns if each connection runs in its own process, which `system_user`
+  and `per_user_privdrop` cause. Run `gosamba` as the account that owns the
+  files instead.
+- `time_machine_max_size` is the disk size that Macs are shown, with a unit of
+  `M`, `G`, `T` or `P` (powers of 1024). Time Machine deletes old backups to stay
+  below it. The server only reports the size, it does not refuse writes beyond
+  it. Everything stored below the share's path counts as used.
+- The used space is measured in the background, at most once a minute and less
+  often if there are many files, so it can be up to about an hour old. Right
+  after a start, a Mac can see too much free space until the first count is done.
+
+The share is not announced as a backup disk on the network. Connect to it in
+Finder first, then choose it in the Time Machine settings.
 
 ## Architecture
 

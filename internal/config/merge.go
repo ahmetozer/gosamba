@@ -97,11 +97,21 @@ func Merge(cli CLI, file File) (Config, error) {
 		if name == "" {
 			name = filepath.Base(fs.Path)
 		}
+		var maxSize uint64
+		if v := fs.TimeMachineMaxSize; v != nil {
+			n, err := parseSize(*v)
+			if err != nil {
+				return Config{}, fmt.Errorf("share %q: time_machine_max_size: %w", name, err)
+			}
+			maxSize = n
+		}
 		cfg.Shares = append(cfg.Shares, ShareConfig{
-			Name:     name,
-			Path:     fs.Path,
-			ReadOnly: fs.ReadOnly,
-			GuestOK:  fs.GuestOK,
+			Name:               name,
+			Path:               fs.Path,
+			ReadOnly:           fs.ReadOnly,
+			GuestOK:            fs.GuestOK,
+			TimeMachine:        fs.TimeMachine,
+			TimeMachineMaxSize: maxSize,
 		})
 	}
 	for _, cs := range cli.Shares {
