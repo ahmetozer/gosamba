@@ -43,9 +43,8 @@ watch very large trees and want the cap to scale with it.
   share allow-lists.
 - **Time Machine shares** — checked settings and an optional size limit; see
   [Time Machine](#time-machine).
-- **Per-user privilege drop** *(optional)* — serve each connection in a
-  re-exec'd worker that drops to the authenticated user's uid/gid (requires
-  root).
+- **Files with the rights of a system user** *(optional, as root)* — the kernel
+  decides what each SMB user may do; see [user mapping](#user-mapping).
 - **Zero-config discovery** — advertises the service over mDNS/Bonjour so Apple
   clients find it automatically.
 - **Flexible config** — command-line flags, a TOML file, or both.
@@ -103,27 +102,37 @@ smbclient //your-host/public -U alice
 | `--no-signing` | Allow unsigned messages. |
 | `--durable-timeout <dur>` | Durable-handle timeout, e.g. `60s`. |
 | `--state-dir <path>` | Reserved — parsed and stored, but nothing reads it yet. |
-| `--per-user-privdrop` | Drop to each authenticated user's uid/gid (requires root). |
+| `--per-user-privdrop` | Serve each connection in a process of its own that drops to the user's uid/gid (requires root). Not for Time Machine; see [user mapping](#user-mapping). |
 | `--log-level <level>` | `debug` \| `info` \| `warn` \| `error`. |
 | `--log-format <fmt>` | `text` \| `json`. |
 | `-V`, `--version` | Print version and exit. |
 
 ### User mapping
 
-The optional `system_user` field decides which OS identity a connection runs as,
-and whether `gosamba` privilege-drops:
+The optional `system_user` field decides whose rights a user has on the files. It
+only has an effect if the server runs as root:
 
-| `-u` form | Runs as | Privilege drop | Reads `/etc/passwd`? |
-| --- | --- | --- | --- |
-| `smb:pass` | the current process user | no | no |
-| `smb:pass:1000` | uid 1000, gid 1000 | yes, if uid differs from current | no |
-| `smb:pass:1000/1001` | uid 1000, gid 1001 | yes, if uid differs from current | no |
-| `smb:pass:alice` | system user `alice` | yes, if it differs from current | yes |
+| `-u` form | Files are accessed as | Reads `/etc/passwd`? |
+| --- | --- | --- |
+| `smb:pass` | the user that runs the server | no |
+| `smb:pass:1000` | uid 1000, gid 1000 | no |
+| `smb:pass:1000/1001` | uid 1000, gid 1001 | no |
+| `smb:pass:alice` | system user `alice` | yes |
 
-Privilege drop only happens when the target uid differs from the current one and
-the server runs as root (per-connection, via a re-exec'd worker). Use a **numeric**
-`system_user` (or omit it) on minimal images such as the `scratch` container,
-which has no `/etc/passwd` — a **named** `system_user` requires it.
+Use a **numeric** `system_user` (or omit it) on minimal images such as the
+`scratch` container, which has no `/etc/passwd` — a **named** `system_user`
+requires it.
+
+- **On Linux** one process serves everybody and takes on the user's identity while
+  it works on files. It needs the capabilities `CAP_SETUID` and `CAP_SETGID`, which
+  root has unless a container takes them away, and does not start without them.
+  The user must be able to enter every folder above the share. Guests act as
+  `nobody`.
+- **`per_user_privdrop = true`**, and macOS as soon as there is a `system_user`,
+  serve each connection in a process of its own, which gives up root after the
+  login. That separates users more strictly. But open files do not survive a
+  reconnect, and clients do not see each other's exclusive opens, so do not use it
+  for Time Machine.
 
 ### TOML config file
 
@@ -195,9 +204,8 @@ time_machine_max_size = "300G"   # optional
 
 - `time_machine = true` makes the server refuse to start with settings that
   backups cannot work with: `read_only = true`, or a `durable_timeout` of zero.
-  It also warns if each connection runs in its own process, which `system_user`
-  and `per_user_privdrop` cause. Run `gosamba` as the account that owns the
-  files instead.
+  It also warns if each connection runs in its own process; see
+  [user mapping](#user-mapping).
 - `time_machine_max_size` is the disk size that Macs are shown, with a unit of
   `M`, `G`, `T` or `P` (powers of 1024). Time Machine deletes old backups to stay
   below it. If a client goes on anyway, writes that need more space fail with
@@ -224,6 +232,7 @@ The codebase is split into focused internal packages:
 | `internal/transport` | SMB direct-TCP framing. |
 | `internal/smb2` / `internal/smb3` | Protocol message codecs and negotiate logic. |
 | `internal/parent` | Connection/session handling, dispatch, and per-connection worker model. |
+| `internal/identity` | Acting as another system user on one thread (Linux). |
 | `internal/ntlm` | NTLMv2 authentication. |
 | `internal/userdb` | In-memory user store. |
 | `internal/vfs` | Safe filesystem access (path resolution, traversal guards). |
@@ -257,8 +266,10 @@ make e2e-deps     # apt-get install smbclient
 - Encryption and signing are **required by default**; only relax them
   (`--no-encryption` / `--no-signing`) on trusted networks.
 - Prefer config-file `nt_hash` entries over plaintext `-u` passwords.
-- Binding `:445` requires elevated privileges; consider `--per-user-privdrop`
-  (as root) so each connection runs with the authenticated user's permissions.
+- Binding `:445` requires elevated privileges. As root, give every user a
+  `system_user`, so that the kernel checks their access to files. On Linux the
+  server itself stays root; with `--per-user-privdrop` the process that serves a
+  connection does not.
 - A connection has 60 seconds to log in. At most 64 connections (32 with a
   process per connection) may be logging in at once; beyond that the server
   closes the oldest one of the address that has the most of them. Connections

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -46,13 +47,13 @@ func TestRun_WarningNamesTimeMachineShare(t *testing.T) {
 	if err := os.WriteFile(config, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for user, want := range map[string]bool{"u:pw:12345": true, "u:pw": false} {
-		out := runUntilListen(t, "-c", config, "-s", t.TempDir()+"=photos", "-u", user)
+	for flag, want := range map[string]bool{"--per-user-privdrop": true, "--per-user-privdrop=false": false} {
+		out := runUntilListen(t, "-c", config, "-s", t.TempDir()+"=photos", "-u", "u:pw:12345", flag)
 		if got := strings.Contains(out, "backup"); got != want {
-			t.Errorf("%s: share named: %v, want %v:\n%s", user, got, want, out)
+			t.Errorf("%s: share named: %v, want %v:\n%s", flag, got, want, out)
 		}
 		if strings.Contains(out, "photos") {
-			t.Errorf("%s: names a share that is not for Time Machine:\n%s", user, out)
+			t.Errorf("%s: names a share that is not for Time Machine:\n%s", flag, out)
 		}
 	}
 }
@@ -78,16 +79,20 @@ func runUntilListen(t *testing.T, args ...string) string {
 	return string(out)
 }
 
-// TestRun_WarnsAboutSystemUser proves the start-up log says what a non-root
-// system_user costs and what to do instead.
-func TestRun_WarnsAboutSystemUser(t *testing.T) {
+// TestRun_WarnsAboutOwnProcesses proves the start-up log says what a process per
+// connection costs and what to do instead. On Linux system_user does not need it.
+func TestRun_WarnsAboutOwnProcesses(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("connections only get their own process when running as root")
 	}
-	for user, want := range map[string]int{"u:pw:12345": 1, "u:pw": 0} {
-		out := runUntilListen(t, "-s", t.TempDir()+"=s", "-u", user)
-		if got := strings.Count(out, "run gosamba as the account"); got != want {
-			t.Errorf("%s: %d warnings, want %d:\n%s", user, got, want, out)
+	system := 0
+	if runtime.GOOS != "linux" {
+		system = 1
+	}
+	for args, want := range map[string]int{"u:pw:12345": system, "u:pw": 0, "u:pw --per-user-privdrop": 1} {
+		out := runUntilListen(t, append([]string{"-s", t.TempDir() + "=s", "-u"}, strings.Fields(args)...)...)
+		if got := strings.Count(out, "in its own process"); got != want {
+			t.Errorf("%s: %d warnings, want %d:\n%s", args, got, want, out)
 		}
 	}
 }

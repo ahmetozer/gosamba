@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -156,21 +157,27 @@ func run(args []string) error {
 	)
 
 	// Gating: decide whether to serve via per-connection re-exec workers (so
-	// each connection can drop to the authenticated user's uid) or in-process
-	// exactly as before. The default path is byte-for-byte unchanged.
+	// each connection can drop to the authenticated user's uid) or in-process.
 	usePrivdrop := parent.ShouldUsePrivdropWorker(cfg.Server.PerUserPrivdrop, os.Geteuid(), cfg.Users)
 	if usePrivdrop && os.Geteuid() != 0 {
 		log.Warn("per-user privilege drop requested but not running as root; serving without privilege drop")
 		usePrivdrop = false
 	}
 	if usePrivdrop {
+		cause, instead := "per_user_privdrop", "do without per_user_privdrop"
+		if runtime.GOOS != "linux" {
+			cause = "system_user or per_user_privdrop"
+			instead = "run gosamba as the account that owns the files instead of root, without these two settings"
+		}
 		timeMachine := "Do not use this for Time Machine"
 		if names := timeMachineShares(cfg.Shares); len(names) > 0 {
 			timeMachine = fmt.Sprintf("Do not use this for Time Machine, as is set for share %s", strings.Join(names, ", "))
 		}
-		log.Warn("system_user or per_user_privdrop makes each connection run in its own process: " +
+		log.Warn(cause + " makes each connection run in its own process: " +
 			"open files do not survive a reconnect, and clients do not see each other's exclusive opens. " +
-			timeMachine + ": run gosamba as the account that owns the files instead of root, without these two settings")
+			timeMachine + ": " + instead)
+	} else if err := parent.CheckIdentities(baseOpts, log); err != nil {
+		return err
 	}
 
 	ln, err := net.Listen("tcp", cfg.Server.Listen)

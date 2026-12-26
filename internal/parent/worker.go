@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -166,8 +167,9 @@ func dropPrivileges(uid, gid int, groups []int) error {
 //
 // The worker model is used when:
 //   - explicit is true (the operator set PerUserPrivdrop), OR
-//   - the process is root (euid==0) AND at least one configured user maps to a
-//     non-root SystemUID (auto-enable: there is something meaningful to drop to).
+//   - the process is root (euid==0), at least one configured user maps to a
+//     non-root SystemUID, and the system cannot let a single thread act as that
+//     user. Linux can; see identity.go.
 //
 // In all other cases connections are served in-process unchanged. When explicit
 // is true but euid!=0, the caller should warn — drops will be skipped per
@@ -176,7 +178,7 @@ func ShouldUsePrivdropWorker(explicit bool, euid int, users []config.UserConfig)
 	if explicit {
 		return true
 	}
-	if euid != 0 {
+	if euid != 0 || runtime.GOOS == "linux" {
 		return false
 	}
 	for _, u := range users {

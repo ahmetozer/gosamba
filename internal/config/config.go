@@ -34,8 +34,9 @@ type ServerConfig struct {
 
 	// PerUserPrivdrop enables the per-connection re-exec worker model: when set
 	// (and the process is root), each accepted connection is served by a child
-	// process that drops to the authenticated user's uid/gid. Default false —
-	// connections are served in-process exactly as before.
+	// process that drops to the authenticated user's uid/gid. Without it, Linux
+	// serves all connections in one process, and macOS does so unless a user has
+	// a system_user.
 	PerUserPrivdrop bool
 }
 
