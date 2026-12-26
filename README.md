@@ -33,7 +33,10 @@ watch very large trees and want the cap to scale with it.
   lease-break, so it never promises a client a cache it cannot revoke.)
 - **Apple client support** — AAPL create-context extensions and a synthesized
   `AFP_AfpInfo` stream so macOS Finder and the iOS Files app work smoothly.
-- **Extended attributes & alternate data streams.**
+- **Extended attributes & alternate data streams** — kept in extended attributes
+  of the file, which limits the size of a stream such as a resource fork: about
+  4 KB on ext4, at most 64 KB on other Linux filesystems, and 64 MB on macOS. A
+  write beyond that fails with "disk full".
 - **Safe path handling** — symlink-escape and path-traversal protection keep
   access inside the share root.
 - **Per-share access control** — read-only and guest shares, with per-user

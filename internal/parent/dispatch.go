@@ -312,12 +312,6 @@ const (
 	maxTreesPerSession = 256
 )
 
-// maxStreamSize bounds an in-memory alternate-data-stream / resource-fork
-// buffer. It caps client-driven allocation and, more importantly, keeps a
-// wire-supplied stream offset from going negative when narrowed to int. The
-// on-disk xattr store imposes its own (smaller) limit at CLOSE.
-const maxStreamSize = 64 << 20 // 64 MiB
-
 // encryptionExempt reports whether a command may arrive in cleartext even when
 // encryption is required. These carry no confidential share data: TREE_CONNECT
 // precedes the client learning the share's encryption policy, and the rest are
@@ -1774,6 +1768,9 @@ func (d *Dispatcher) handleRead(rw io.ReadWriter, hdr smb2.Header, body []byte, 
 		return true
 	}
 	if open.IsStream {
+		if d.Conn != nil && d.Conn.MaxIOSize != 0 {
+			req.Length = min(req.Length, d.Conn.MaxIOSize)
+		}
 		data, err := open.readStreamAt(req.Offset, req.Length)
 		switch {
 		case err == io.EOF:

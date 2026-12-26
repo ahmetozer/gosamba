@@ -173,3 +173,25 @@ func TestFixStreams_TooLargeFailsAtOnce(t *testing.T) {
 	s.c.mustClose(t, s.sess, o)
 	s.check(t, "kept")
 }
+
+// A refused size must not cost memory first, and what the server holds of all
+// streams together stays small.
+func TestFixStreams_MemoryIsBounded(t *testing.T) {
+	if held := maxStreamSize * len(streamLocks); held > 64<<20 {
+		t.Errorf("streams can take %d MiB at a time, want at most 64", held>>20)
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("attributes of 64 KiB and more can be stored")
+	}
+	s := newStreamCase(t)
+	o := s.open(t, smb2.CreateDispositionOpenIf)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if st := s.c.setInfo(t, s.sess, o, smb2.FileEndOfFileInformation, eofBuf(64<<20)); st != smb2.StatusDiskFull {
+		t.Errorf("end of file = %#x, want DISK_FULL", uint32(st))
+	}
+	runtime.ReadMemStats(&after)
+	if n := after.TotalAlloc - before.TotalAlloc; n > 1<<20 {
+		t.Errorf("a refused size allocated %d KiB", n>>10)
+	}
+}

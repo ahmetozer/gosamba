@@ -57,16 +57,17 @@ func synthAFPInfo() []byte {
 // others wrote, and an open handle costs no memory for the contents.
 
 // streamLocks make the read and the write of a change to a stream one step. They
-// are chosen by inode number and also bound how many streams the server has in
-// memory at a time. Each is held for a few system calls and nothing else is locked
-// under it.
-var streamLocks [64]sync.Mutex
+// are chosen by inode number. A stream is in memory only under its lock, so their
+// number times maxStreamSize bounds what all streams of the server take; both
+// depend on the system. Each is held for a few system calls and nothing else is
+// locked under it.
+var streamLocks [streamLockCount]sync.Mutex
 
 // withStream runs fn like withPath, and alone among those that use this stream.
 func (o *Open) withStream(fn func(path string) error) error {
 	return o.withPath(func(path string, info os.FileInfo) error {
 		_, ino := unixModeAndInode(info)
-		mu := &streamLocks[ino%uint64(len(streamLocks))]
+		mu := &streamLocks[ino%streamLockCount]
 		mu.Lock()
 		defer mu.Unlock()
 		return fn(path)
