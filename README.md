@@ -151,6 +151,12 @@ system_user  = "alice"    # optional: name, uid (e.g. "1000"), or uid/gid ("1000
 allow_shares = ["public"]
 ```
 
+`guest_ok = true` lets anyone connect to the share without a password. A guest
+has no key, so its traffic is neither encrypted nor signed. The server therefore
+refuses to start if a share has `guest_ok = true` while `encryption` is
+`required` (the default): set it to `preferred` or `off` (or pass
+`--no-encryption`), or remove `guest_ok`.
+
 An unknown or misspelled setting in a `[[share]]` or `[[user]]` block is an error
 at startup. In `[server]` and `[log]` it is ignored.
 

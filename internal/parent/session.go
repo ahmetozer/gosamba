@@ -578,7 +578,12 @@ type SessionSetupHandler struct {
 }
 
 // hasGuestShare reports whether any configured share allows anonymous access.
+// None does while encryption is required, as a guest has no key to encrypt with.
+// config.Validate refuses such a configuration; this holds even without it.
 func (h *SessionSetupHandler) hasGuestShare() bool {
+	if h.RequireEncryption {
+		return false
+	}
 	for _, s := range h.Shares {
 		if s.GuestOK {
 			return true

@@ -388,6 +388,27 @@ func TestFixSession_FinishedSessionKeepsItsUser(t *testing.T) {
 	}
 }
 
+// TestFixSession_NoGuestWithRequiredEncryption covers what config.Validate
+// already refuses: a guest has no key, so it must not get a session on a server
+// that requires encryption.
+func TestFixSession_NoGuestWithRequiredEncryption(t *testing.T) {
+	for _, required := range []bool{true, false} {
+		hs := newFixCryptoHarness(t, smb2.CipherAES256GCM, fixSessionUsers())
+		hs.h.Shares = []config.ShareConfig{{Name: "guests", GuestOK: true}}
+		hs.h.RequireEncryption = required
+		leg := hs.leg1(t, 1)
+		auth := buildAuthenticate(t, leg, "", "", "", false, nil)
+		hdr, body, frame := sessionSetupFrame(auth.secBuf, 2, leg.sessionID)
+		sess, err := hs.h.HandleSessionSetup(hs.pipe, hdr, body, frame)
+		if required && (err == nil || sess != nil) {
+			t.Error("a guest logged in although encryption is required")
+		}
+		if !required && (err != nil || !sess.IsGuest) {
+			t.Errorf("guest refused: %v", err)
+		}
+	}
+}
+
 // --- durable reclaim must not downgrade a handle ----------------------------
 
 // TestFixSession_DurableReclaimIsNotDowngraded guards against a reclaim that

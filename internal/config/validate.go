@@ -95,6 +95,11 @@ func Validate(cfg *Config) error {
 			return fmt.Errorf("share %q: path %q is not a directory", s.Name, s.Path)
 		}
 
+		// A guest has no session key, so its traffic is never encrypted.
+		if s.GuestOK && cfg.Server.Encryption == EncryptionRequired {
+			return fmt.Errorf("share %q: guest_ok cannot be used with encryption = \"required\", a guest's traffic is not encrypted: "+
+				"set encryption to \"preferred\" or \"off\" (or use --no-encryption), or remove guest_ok", s.Name)
+		}
 		if s.TimeMachineMaxSize != 0 && !s.TimeMachine {
 			return fmt.Errorf("share %q: time_machine_max_size needs time_machine = true", s.Name)
 		}
