@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ahmetozer/gosamba/internal/config"
+	"github.com/ahmetozer/gosamba/internal/identity"
 	"github.com/ahmetozer/gosamba/internal/ntlm"
 	"github.com/ahmetozer/gosamba/internal/smb2"
 	"github.com/ahmetozer/gosamba/internal/smb3"
@@ -28,6 +29,7 @@ type Tree struct {
 	Share config.ShareConfig // Path is the real one, without symlinks
 	label string             // the volume's name, from the path as configured
 	usage *usageMeter        // nil without a limit on the share's size
+	runAs *identity.Identity // the session's; see Open.asUser
 }
 
 // Open is a single open file/dir handle within a Session.
@@ -212,6 +214,10 @@ type Session struct {
 	C2SCipherKey   []byte
 	ApplicationKey []byte
 
+	// runAs is the system user whose rights decide what the session may do, or
+	// nil if that is the server's. It is set before Authenticated and never again.
+	runAs *identity.Identity
+
 	// Authenticated latches true once SESSION_SETUP completes successfully
 	// (type-3 NTLM verified, or an accepted guest). Until then the session
 	// exists only to carry the multi-leg NTLM handshake; the dispatcher must
@@ -283,7 +289,7 @@ func (s *Session) AddTree(share config.ShareConfig) *Tree {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.initTables()
-	t := &Tree{ID: s.nextTreeID.Add(1), Share: share, label: label, usage: sharedUsage.meter(share)}
+	t := &Tree{ID: s.nextTreeID.Add(1), Share: share, label: label, usage: sharedUsage.meter(share), runAs: s.runAs}
 	s.trees[t.ID] = t
 	return t
 }
@@ -580,6 +586,10 @@ type SessionSetupHandler struct {
 	// behaviour.
 	Index *SessionIndex
 
+	// OwnProcess says that this process serves one connection and takes on the
+	// user's identity as a whole after the login; see RunWorker.
+	OwnProcess bool
+
 	// Host identifies this connection to the index: the session table whose
 	// SessionId must be invalidated, and the dispatcher that owns the resume
 	// keys, notify registrations and durable entries of anything released.
@@ -857,6 +867,16 @@ func (h *SessionSetupHandler) handleType3(rw io.ReadWriter, hdr smb2.Header, typ
 			// 2.0.2 / 2.1: Session.SigningKey = SessionKey (HMAC-SHA256 signing,
 			// no SMB3 KDF). We store the 16-byte session key directly.
 			sess.SigningKey = append([]byte(nil), sessionKey...)
+		}
+	}
+	if !h.OwnProcess {
+		if isGuest {
+			sess.runAs, err = guestIdentity(h.Log)
+		} else {
+			sess.runAs, err = userIdentity(*user, h.Log)
+		}
+		if err != nil {
+			return nil, h.failAuth(rw, hdr, fmt.Errorf("user %q: system user: %w", user.Name, err))
 		}
 	}
 	sess.User = *user

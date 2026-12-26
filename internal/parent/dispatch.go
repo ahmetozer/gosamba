@@ -505,6 +505,14 @@ func (d *Dispatcher) Dispatch(rw io.ReadWriter, hdr smb2.Header, body, frame []b
 		defer unlock()
 	}
 
+	if sess.runAs == nil || asServer(hdr.Command) {
+		return d.handle(rw, hdr, body, sess)
+	}
+	return d.asUser(rw, hdr, sess, func() bool { return d.handle(rw, hdr, body, sess) })
+}
+
+// handle runs the handler of one request. Dispatch has checked that it may run.
+func (d *Dispatcher) handle(rw io.ReadWriter, hdr smb2.Header, body []byte, sess *Session) bool {
 	switch hdr.Command {
 	case smb2.CommandTreeConnect:
 		return d.handleTreeConnect(rw, hdr, body, sess)
@@ -1110,6 +1118,14 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 		}
 	}
 
+	return d.asUser(rw, hdr, sess, func() bool {
+		return d.createFile(rw, hdr, sess, tree, req, durReq, leaseReq)
+	})
+}
+
+// createFile is the part of CREATE that works on the share's files.
+func (d *Dispatcher) createFile(rw io.ReadWriter, hdr smb2.Header, sess *Session, tree *Tree,
+	req smb2.CreateRequest, durReq durableRequest, leaseReq leaseRequest) bool {
 	// A timewarp token asks for the file as it was at a point in time. This
 	// server keeps no previous versions, so MS-SMB2 §3.3.5.9.5 requires the
 	// CREATE to fail with STATUS_NOT_FOUND rather than quietly serving the live
@@ -1486,8 +1502,10 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 		if err != nil && !wantsWrite && !errors.Is(err, syscall.ELOOP) {
 			// Read-only fallback. ELOOP is excluded because the retry would
 			// fail exactly the same way — O_NOFOLLOW refuses a symlink whatever
-			// the access mode.
-			f, err = os.OpenFile(osPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+			// the access mode. O_NONBLOCK is for a FIFO, which would hold up
+			// this request, and with it the end of the connection, until
+			// somebody writes to it.
+			f, err = os.OpenFile(osPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		}
 		if err != nil {
 			// ELOOP can only mean a symlink was swapped in after the resolve
@@ -1629,7 +1647,7 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 	// Register a durable handle and collect the extra response contexts
 	// (DH2Q/DHnQ echo, RqLs lease grant) to append to the AAPL/MxAc/QFid set.
 	respCtxs := buildCreateResponseContexts(req.CreateContexts, d.Conn, tree, granted, diskFileID, volumeID)
-	respCtxs = d.applyDurableAndLease(open, durReq, leaseReq, respCtxs, sess.User.Name)
+	respCtxs = d.applyDurableAndLease(open, durReq, leaseReq, respCtxs, sess.account())
 
 	resp := smb2.EncodeCreateResponse(smb2.CreateResponse{
 		CreateAction:   createAction,
@@ -1780,7 +1798,11 @@ func (d *Dispatcher) handleRead(rw io.ReadWriter, hdr smb2.Header, body []byte, 
 		if d.Conn != nil && d.Conn.MaxIOSize != 0 {
 			req.Length = min(req.Length, d.Conn.MaxIOSize)
 		}
-		data, err := open.readStreamAt(req.Offset, req.Length)
+		var data []byte
+		err := open.asUser(func() (err error) {
+			data, err = open.readStreamAt(req.Offset, req.Length)
+			return err
+		})
 		switch {
 		case err == io.EOF:
 			d.respondError(rw, hdr, smb2.StatusEndOfFile, sess)
@@ -2037,7 +2059,11 @@ func (d *Dispatcher) handleFlush(rw io.ReadWriter, hdr smb2.Header, body []byte,
 	}
 	file := open.File
 	if open.IsStream {
-		if file, err = open.openStreamBase(); err == nil {
+		err = open.asUser(func() (err error) {
+			file, err = open.openStreamBase()
+			return err
+		})
+		if err == nil {
 			defer file.Close()
 		}
 	}
@@ -2695,13 +2721,9 @@ var (
 )
 
 // posixIdentity is the identity a directory listing derives its access hints
-// against: the credentials this process is running as.
-//
-// With the per-user privilege-drop worker enabled those ARE the authenticated
-// SMB user's credentials — the worker drops in OnAuthenticated, and a
-// QUERY_DIRECTORY cannot arrive before a session and a tree exist — and without
-// it every user's I/O runs as the one server identity anyway. Either way it is
-// the identity whose permissions decide whether a later READ or WRITE succeeds.
+// against: the credentials that the listing itself runs with, which are those of
+// the session's user (see identity.go and RunWorker). It is the identity whose
+// permissions decide whether a later READ or WRITE succeeds.
 type posixIdentity struct {
 	uid    uint32
 	gid    uint32
@@ -2709,10 +2731,9 @@ type posixIdentity struct {
 	root   bool
 }
 
-// currentPosixIdentity reads the process credentials. It is read once per
-// response (see encodeDirEntriesLimited) rather than cached in a package-level
-// variable on purpose: the privilege drop happens IN-PROCESS, so a cache
-// populated before it would keep answering as root for the life of the worker.
+// currentPosixIdentity reads the credentials of the calling thread. It is read
+// once per response (see encodeDirEntriesLimited) and not cached, because the
+// next response can be for another user.
 //
 // It is a var so a test can stand in an identity it does not run as; the group
 // and "other" triads are otherwise unreachable from a test that owns every file
@@ -3313,13 +3334,20 @@ func (d *Dispatcher) handleQueryInfo(rw io.ReadWriter, hdr smb2.Header, body []b
 
 	switch req.InfoType {
 	case smb2.InfoTypeFile:
-		info, err := openFileInfo(open)
+		var buf []byte
+		var ok bool
+		err := open.asUser(func() error {
+			info, err := openFileInfo(open)
+			if err == nil {
+				buf, ok = encodeFileInfo(req.FileInfoClass, info, open)
+			}
+			return err
+		})
 		if err != nil {
 			d.Log.Warn("query-info: cannot stat the file", "class", req.FileInfoClass, "path", open.path(), "err", err)
 			d.respondError(rw, hdr, statusFromErr(err), sess)
 			return true
 		}
-		buf, ok := encodeFileInfo(req.FileInfoClass, info, open)
 		if !ok {
 			d.Log.Warn("query-info: unsupported file info class", "class", req.FileInfoClass, "path", open.path())
 			d.respondError(rw, hdr, smb2.StatusNotSupported, sess)
@@ -3831,6 +3859,9 @@ func (d *Dispatcher) handleChangeNotify(rw io.ReadWriter, hdr smb2.Header, body 
 	})
 	if err == nil {
 		w, err = inotify.NewWatcher(root, watchTree)
+	}
+	if err == nil && sess.runAs != nil {
+		w.Do = sess.runAs.Do // new folders are found long after this request
 	}
 	if err != nil {
 		d.Log.Warn("inotify init failed", "path", open.path(), "err", err)

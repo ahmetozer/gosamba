@@ -3,7 +3,9 @@
 package inotify
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -48,6 +50,10 @@ type Watcher struct {
 	recursive bool
 	watchMap  map[int]string
 	Events    chan InotifyEvent
+
+	// Do, if set before Watch, runs what the event loop does with paths, for a
+	// caller that does not want it to happen with the rights of the process.
+	Do func(func()) error
 }
 
 // addWatch registers a single inotify watch on dir.
@@ -80,13 +86,18 @@ func (w *Watcher) watchDir(path string) error {
 		return w.addWatch(path)
 	}
 	return filepath.Walk(path, func(walkPath string, fi os.FileInfo, err error) error {
-		if err != nil {
-			return err
+		if err == nil && fi.IsDir() {
+			err = w.addWatch(walkPath)
 		}
-		if !fi.IsDir() {
+		// A folder below path that the user may not read, or that has just gone,
+		// is left out and does not end the watch of all the others.
+		if walkPath != path && (errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist)) {
+			if fi != nil && fi.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
-		return w.addWatch(walkPath)
+		return err
 	})
 }
 

@@ -195,6 +195,10 @@ type Watcher struct {
 	close      chan struct{}
 	eventsOnce sync.Once
 	Events     chan InotifyEvent
+
+	// Do is for Linux. Here nothing sets it, because only a whole process can act
+	// as another user.
+	Do func(func()) error
 }
 
 // New creates a recursive kqueue watcher for the specified path.

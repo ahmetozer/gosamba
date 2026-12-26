@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 
@@ -53,12 +54,22 @@ func (w *Watcher) parseEvents(buf []byte) error {
 func (w *Watcher) handleEvent(ev systemInotifyEvent, fullPath string) {
 	switch {
 	case ev.Mask&unix.IN_CREATE != 0:
-		if fi, err := os.Stat(fullPath); err == nil && fi.IsDir() {
+		isDir := false
+		look := func() {
+			fi, err := os.Stat(fullPath)
+			isDir = err == nil && fi.IsDir()
 			// Only a recursive watcher follows the new directory; a
 			// non-recursive one reports the create and stops there.
-			if w.recursive {
+			if isDir && w.recursive {
 				_ = w.watchDir(fullPath)
 			}
+		}
+		if w.Do == nil {
+			look()
+		} else if err := w.Do(look); err != nil {
+			slog.Warn("cannot look at a new file for a watch", "err", err)
+		}
+		if isDir {
 			w.send(InotifyEvent{Path: fullPath, Event: FolderCreate})
 		} else {
 			w.send(InotifyEvent{Path: fullPath, Event: FileCreate})

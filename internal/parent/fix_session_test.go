@@ -180,7 +180,7 @@ func fixSessionUsers() []config.UserConfig {
 	mk := func(name, pw string) config.UserConfig {
 		return config.UserConfig{
 			Name: name, NTHash: userdb.NTHash(pw),
-			SystemUser: "nobody", SystemUID: 65534, SystemGID: 65534,
+			SystemUID: os.Getuid(), SystemGID: os.Getgid(),
 			AllowShares: []string{"*"},
 		}
 	}

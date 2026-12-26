@@ -335,7 +335,10 @@ func hasEntries(dir string) bool {
 func (o *Open) deleteOnRelease() {
 	// The locks and the descriptor are released after this, whatever happens.
 	defer contain(nil, "a delete-on-close", nil)
-	if err := o.deleteOnClose(); err != nil {
+	if !o.DeleteOnClose {
+		return // the common case, which needs no change of user
+	}
+	if err := o.asUser(o.deleteOnClose); err != nil {
 		slog.Warn("delete-on-close failed", "path", o.namePath(), "err", err)
 	}
 }

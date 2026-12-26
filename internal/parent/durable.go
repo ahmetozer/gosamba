@@ -13,6 +13,7 @@ package parent
 import (
 	"encoding/binary"
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -221,7 +222,7 @@ type durableEntry struct {
 	// timeout is how long the entry stays reclaimable after it detaches.
 	timeout   time.Duration
 	shareName string // original share name; reconnect must arrive on same share
-	// userName is the SMB user that opened the handle. A reconnect from a
+	// userName is the account that opened the handle; see Session.account. A reconnect from a
 	// different principal must not be able to take it over (MS-SMB2 §3.3.5.9.7
 	// requires the reclaim to be made by the same security context).
 	userName string
@@ -314,6 +315,10 @@ func (t *DurableTable) Register(clientGuid, createGuid [16]byte, open *Open, tim
 	if t == nil {
 		return false
 	}
+	// Handles are released outside the lock: that can delete a file, which can
+	// wait for the disk and for requests that wait for this lock.
+	var old *Open
+	defer func() { releaseOpen(old) }()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	k := durableKey{clientGuid: clientGuid, createGuid: createGuid}
@@ -327,7 +332,7 @@ func (t *DurableTable) Register(clientGuid, createGuid [16]byte, open *Open, tim
 		// connection left to close its fd on teardown, so release it here; an
 		// attached one is still owned by its connection, which closes it.
 		if superseded && !prev.attached() {
-			releaseOpen(prev.open)
+			old = prev.open
 		}
 		delete(t.entries, k)
 		return false
@@ -339,7 +344,7 @@ func (t *DurableTable) Register(clientGuid, createGuid [16]byte, open *Open, tim
 			// clobbering (and thereby orphaning) it.
 			return false
 		}
-		releaseOpen(prev.open)
+		old = prev.open
 	}
 	t.entries[k] = &durableEntry{
 		open:      open,
@@ -375,6 +380,8 @@ func (t *DurableTable) Reclaim(clientGuid, createGuid [16]byte) (*Open, bool) {
 	if t == nil {
 		return nil, false
 	}
+	var old *Open
+	defer func() { releaseOpen(old) }() // outside the lock, see Register
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	k := durableKey{clientGuid: clientGuid, createGuid: createGuid}
@@ -389,7 +396,7 @@ func (t *DurableTable) Reclaim(clientGuid, createGuid [16]byte) (*Open, bool) {
 		// locks, which the kernel releases automatically on close anyway) —
 		// release the in-process ranges before closing so the global lock
 		// table doesn't leak entries for a file we'll never touch again.
-		releaseOpen(e.open)
+		old = e.open
 		return nil, false
 	}
 	return e.open, true
@@ -412,6 +419,8 @@ func (t *DurableTable) reclaimChecked(clientGuid, createGuid [16]byte, shareName
 	if t == nil {
 		return nil, false
 	}
+	var old *Open
+	defer func() { releaseOpen(old) }() // outside the lock, see Register
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	k := durableKey{clientGuid: clientGuid, createGuid: createGuid}
@@ -422,7 +431,7 @@ func (t *DurableTable) reclaimChecked(clientGuid, createGuid [16]byte, shareName
 	if e.expired(time.Now()) {
 		// Lazy eviction: close the fd so we don't leak it. Release ranges
 		// first (see the equivalent comment in Reclaim above).
-		releaseOpen(e.open)
+		old = e.open
 		delete(t.entries, k)
 		return nil, false
 	}
@@ -552,7 +561,7 @@ func (d *Dispatcher) handleDurableReconnect(rw io.ReadWriter, hdr smb2.Header, s
 	if d.Conn == nil || d.Conn.Durable == nil {
 		return false
 	}
-	open, ok := d.Conn.Durable.reclaimForReconnect(d.Conn.ClientGuid, durableLookupKey(rec), tree.Share.Name, sess.User.Name)
+	open, ok := d.Conn.Durable.reclaimForReconnect(d.Conn.ClientGuid, durableLookupKey(rec), tree.Share.Name, sess.account())
 	if !ok {
 		return false
 	}
@@ -572,7 +581,7 @@ func (d *Dispatcher) handleDurableReconnect(rw io.ReadWriter, hdr smb2.Header, s
 	// In that case leave this open non-durable — clobbering the racer's live
 	// entry is exactly the orphaning Register refuses to do — so that teardown
 	// closes our fd instead of leaving it for a reclaim that can never happen.
-	if !d.Conn.Durable.Register(open.DurableClientGuid, open.DurableCreateGuid, open, open.DurableTimeout, tree.Share.Name, sess.User.Name) {
+	if !d.Conn.Durable.Register(open.DurableClientGuid, open.DurableCreateGuid, open, open.DurableTimeout, tree.Share.Name, sess.account()) {
 		open.IsDurable = false
 		d.Log.Warn("durable handle re-registration refused after reconnect; handle is not reclaimable",
 			"path", open.path(), "share", tree.Share.Name)
@@ -640,7 +649,7 @@ func (d *Dispatcher) handleCreateReplay(rw io.ReadWriter, hdr smb2.Header, sess 
 	}
 	// Either the connection was lost along with the response, and the handle
 	// waits for its client like in a reconnect, or this session has it.
-	open, reclaimed := d.Conn.Durable.reclaimForReconnect(d.Conn.ClientGuid, dq.guid, tree.Share.Name, sess.User.Name)
+	open, reclaimed := d.Conn.Durable.reclaimForReconnect(d.Conn.ClientGuid, dq.guid, tree.Share.Name, sess.account())
 	if !reclaimed {
 		if open = d.Conn.Durable.lookup(d.Conn.ClientGuid, dq.guid); open == nil {
 			return false
@@ -659,13 +668,13 @@ func (d *Dispatcher) handleCreateReplay(rw io.ReadWriter, hdr smb2.Header, sess 
 	}
 	d.Log.Debug("create replayed", "path", open.path(), "share", tree.Share.Name)
 
-	info, _ := open.stat()
+	info := open.statAsUser()
 	diskFileID, volumeID := unixInodeAndDev(info)
 	ctxs := buildCreateResponseContexts(req.CreateContexts, d.Conn, tree, open.GrantedAccess, diskFileID, volumeID)
 	// The same request gets the same grant, unless a racing connection took the
 	// slot after the reclaim; see handleDurableReconnect.
 	open.IsDurable = false
-	ctxs = d.applyDurableAndLease(open, dq, lr, ctxs, sess.User.Name)
+	ctxs = d.applyDurableAndLease(open, dq, lr, ctxs, sess.account())
 	d.respondExisting(rw, hdr, sess, open, ctxs)
 	return true
 }
@@ -700,13 +709,23 @@ func (d *Dispatcher) adoptOpen(rw io.Writer, hdr smb2.Header, sess *Session, tre
 	return false
 }
 
+// statAsUser is stat for a request that does not run as the user. It returns nil
+// if there is no answer.
+func (o *Open) statAsUser() (info os.FileInfo) {
+	_ = o.asUser(func() (err error) {
+		info, err = o.stat()
+		return err
+	})
+	return info
+}
+
 // respondExisting answers a CREATE with a handle that exists already. The caller
 // holds open.mu.
 func (d *Dispatcher) respondExisting(rw io.Writer, hdr smb2.Header, sess *Session, open *Open, ctxs []byte) {
 	d.LastCreatedFileID = open.FileID
 	d.HasLastCreated = true
 
-	st, _ := open.stat()
+	st := open.statAsUser()
 	attrs := uint32(smb2.FileAttrNormal)
 	var allocSize, endOfFile uint64
 	if open.IsDir {

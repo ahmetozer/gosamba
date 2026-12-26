@@ -403,6 +403,7 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 		RequireEncryption: opts.RequireEncryption,
 		Index:             index,
 		Host:              host,
+		OwnProcess:        opts.OnAuthenticated != nil,
 	}
 	dispatcher = &Dispatcher{
 		Conn:              conn,
