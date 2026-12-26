@@ -66,7 +66,7 @@ func TestXattr_StreamRoundTrip(t *testing.T) {
 	}
 
 	// listStreams enumerates it with correct size.
-	streams, err := listStreams(path)
+	streams, err := listStreams(fileRef{path: path})
 	if err != nil {
 		t.Fatalf("listStreams: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestXattr_EARoundTrip(t *testing.T) {
 		t.Skip("filesystem does not support user xattrs")
 	}
 
-	if err := setEA(path, "DOSATTRIB", []byte("hello")); err != nil {
+	if err := setEA(fileRef{path: path}, "DOSATTRIB", []byte("hello")); err != nil {
 		t.Fatalf("setEA: %v", err)
 	}
 	// Also drop an ADS stream — listEAs must NOT include it.
@@ -133,7 +133,7 @@ func TestXattr_EARoundTrip(t *testing.T) {
 		t.Fatalf("on-disk EA = %q, want hello", raw[:n])
 	}
 
-	eas, err := listEAs(path)
+	eas, err := listEAs(fileRef{path: path})
 	if err != nil {
 		t.Fatalf("listEAs: %v", err)
 	}
@@ -292,7 +292,7 @@ func TestEA_SetInfoPersists(t *testing.T) {
 	}
 
 	// QUERY_INFO returns them; decode and verify both present.
-	info := openFileInfo(open)
+	info, _ := openFileInfo(open)
 	out, ok := encodeFileInfo(smb2.FileFullEaInformation, info, open)
 	if !ok {
 		t.Fatal("encodeFileInfo FullEa not ok")

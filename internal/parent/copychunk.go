@@ -237,7 +237,7 @@ func (d *Dispatcher) handleCopyChunk(rw io.ReadWriter, hdr smb2.Header, req smb2
 	// copy inside the server does not make it less of a write.
 	if target.Tree != nil && target.Tree.Share.ReadOnly {
 		d.Log.Warn("copychunk refused on read-only share",
-			"share", target.Tree.Share.Name, "path", target.Path, "session_id", sess.ID)
+			"share", target.Tree.Share.Name, "path", target.path(), "session_id", sess.ID)
 		d.respondError(rw, hdr, smb2.StatusAccessDenied, sess)
 		return true
 	}
@@ -279,7 +279,7 @@ func (d *Dispatcher) handleCopyChunk(rw io.ReadWriter, hdr smb2.Header, req smb2
 
 	srcInfo, err := source.File.Stat()
 	if err != nil {
-		d.Log.Warn("copychunk source stat failed", "path", source.Path, "err", err)
+		d.Log.Warn("copychunk source stat failed", "path", source.path(), "err", err)
 		d.respondError(rw, hdr, statusFromErr(err), sess)
 		return true
 	}
@@ -314,7 +314,7 @@ func (d *Dispatcher) handleCopyChunk(rw io.ReadWriter, hdr smb2.Header, req smb2
 				err = io.ErrUnexpectedEOF
 			}
 			d.Log.Warn("copychunk copy failed",
-				"src", source.Path, "dst", target.Path,
+				"src", source.path(), "dst", target.path(),
 				"chunk", chunksWritten, "copied", n, "want", ch.Length, "err", err)
 			// ChunkBytesWritten under a failure status is how much of the
 			// chunk that failed did get through (MS-SMB2 2.2.32.2).
@@ -329,7 +329,7 @@ func (d *Dispatcher) handleCopyChunk(rw io.ReadWriter, hdr smb2.Header, req smb2
 	}
 
 	d.Log.Debug("copychunk complete",
-		"src", source.Path, "dst", target.Path, "chunks", chunksWritten, "bytes", totalWritten)
+		"src", source.path(), "dst", target.path(), "chunks", chunksWritten, "bytes", totalWritten)
 	// ChunkBytesWritten is 0 on full success: it only carries a partial count
 	// when the operation failed part-way through a chunk.
 	d.respondSuccess(rw, hdr, sess, smb2.EncodeIoctlResponse(smb2.IoctlResponse{

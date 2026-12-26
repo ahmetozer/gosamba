@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -909,6 +910,7 @@ func (d *Dispatcher) releaseOpens(opens []*Open) {
 			d.Conn.Durable.Remove(o.DurableClientGuid, o.DurableCreateGuid)
 		}
 		o.deleteOnRelease()
+		untrackName(o)
 		if o.File != nil {
 			if d.locks != nil {
 				d.locks.releaseAll(o)
@@ -1468,6 +1470,13 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 	case isDir:
 		open.nameInfo = st // nameBirth follows below, with the response's times
 	}
+	trackName(open)
+	added := false
+	defer func() {
+		if !added {
+			untrackName(open)
+		}
+	}()
 	if !isDir {
 		// Always open RW when possible so that later SET_INFO (truncate / EOF)
 		// or rename ops on this handle don't fail with EBADF. If RW fails
@@ -1575,6 +1584,7 @@ func (d *Dispatcher) handleCreate(rw io.ReadWriter, hdr smb2.Header, body []byte
 		d.respondError(rw, hdr, smb2.StatusUserSessionDeleted, sess)
 		return true
 	}
+	added = true
 
 	d.LastCreatedFileID = open.FileID
 	d.HasLastCreated = true
@@ -1805,7 +1815,7 @@ func (d *Dispatcher) handleRead(rw io.ReadWriter, hdr smb2.Header, body []byte, 
 	buf, data, prefix := d.newReadResponseFrame(sess, int(length))
 	n, err := open.File.ReadAt(data, int64(req.Offset))
 	if err != nil && err != io.EOF {
-		d.Log.Warn("read failed", "path", open.Path, "err", err)
+		d.Log.Warn("read failed", "path", open.path(), "err", err)
 		d.respondError(rw, hdr, statusFromErr(err), sess)
 		return true
 	}
@@ -1999,7 +2009,7 @@ func (d *Dispatcher) handleWrite(rw io.ReadWriter, hdr smb2.Header, body []byte,
 	}
 	n, err := open.File.WriteAt(req.Data, int64(req.Offset))
 	if err != nil {
-		d.Log.Warn("write failed", "path", open.Path, "err", err)
+		d.Log.Warn("write failed", "path", open.path(), "err", err)
 		d.respondError(rw, hdr, statusFromErr(err), sess)
 		return true
 	}
@@ -2027,7 +2037,7 @@ func (d *Dispatcher) handleFlush(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		// A client that is told SUCCESS drops its own copy of the data, so a
 		// failed sync has to reach it.
 		if err := syncFile(open.File); err != nil {
-			d.Log.Warn("flush failed", "path", open.Path, "err", err)
+			d.Log.Warn("flush failed", "path", open.path(), "err", err)
 			d.respondError(rw, hdr, statusFromErr(err), sess)
 			return true
 		}
@@ -2052,7 +2062,7 @@ func (d *Dispatcher) handleSetInfo(rw io.ReadWriter, hdr smb2.Header, body []byt
 	d.Log.Debug("set-info",
 		"info_type", req.InfoType,
 		"info_class", req.FileInfoClass,
-		"path", open.Path,
+		"path", open.path(),
 		"buf_len", len(req.Buffer),
 	)
 	// Enforce read-only share: SET_INFO is always a write mutation.
@@ -2134,9 +2144,16 @@ func (d *Dispatcher) handleSetInfo(rw io.ReadWriter, hdr smb2.Header, body []byt
 		// asks, and not only at CLOSE, where few clients look for an error. CLOSE
 		// can still fail, because something can be created in it until then. A
 		// link to a directory can always go.
-		if req.Buffer[0] != 0 && open.IsDir && open.LinkPath == "" && hasEntries(open.Path) {
-			d.respondError(rw, hdr, smb2.StatusDirectoryNotEmpty, sess)
-			return true
+		if req.Buffer[0] != 0 && open.IsDir && !open.viaLink() {
+			full := false
+			_ = open.withPath(func(path string, _ os.FileInfo) error {
+				full = hasEntries(path)
+				return nil
+			})
+			if full {
+				d.respondError(rw, hdr, smb2.StatusDirectoryNotEmpty, sess)
+				return true
+			}
 		}
 		open.DeleteOnClose = req.Buffer[0] != 0
 	case smb2.FileRenameInformation:
@@ -2171,7 +2188,8 @@ func (d *Dispatcher) handleSetInfo(rw io.ReadWriter, hdr smb2.Header, body []byt
 		// silently (matching the prior accept-and-drop behavior) so clients
 		// don't conclude the handle is broken.
 		for _, ea := range parseFullEaList(req.Buffer) {
-			if err := setEAOnFile(open.File, open.Path, ea.Name, ea.Value); err != nil {
+			err := open.withRef(func(r fileRef) error { return setEA(r, ea.Name, ea.Value) })
+			if err != nil {
 				if errors.Is(err, errXattrUnsupported) {
 					break
 				}
@@ -2197,7 +2215,7 @@ func (d *Dispatcher) handleSetInfo(rw io.ReadWriter, hdr smb2.Header, body []byt
 				// still needs uploading; answering SUCCESS for a time we never
 				// set makes it treat a stale copy as up to date indefinitely.
 				if err := setTimesOnOpen(open, at, wt); err != nil {
-					d.Log.Warn("set-info: setting times failed", "path", open.Path, "err", err)
+					d.Log.Warn("set-info: setting times failed", "path", open.path(), "err", err)
 					d.respondError(rw, hdr, statusFromErr(err), sess)
 					return true
 				}
@@ -2224,23 +2242,31 @@ func truncateOpen(open *Open, size int64) error {
 	if open.File != nil {
 		return open.File.Truncate(size)
 	}
-	return os.Truncate(open.Path, size)
+	return open.withPath(func(path string, _ os.FileInfo) error { return os.Truncate(path, size) })
 }
 
 // setTimesOnOpen applies access/modification times to the file behind an Open.
 //
 // os.Chtimes resolves the path and follows symlinks, which reopens the TOCTOU
-// window that CREATE's O_NOFOLLOW closed. utimensat with AT_SYMLINK_NOFOLLOW
-// never traverses a symlink at the leaf and, unlike futimes(2), keeps the full
-// nanosecond resolution the client's 100 ns FILETIME deserves — a microsecond
-// rounding would make the mtime the client reads back differ from the one it
-// set.
+// window that CREATE's O_NOFOLLOW closed. setTimes uses the descriptor where the
+// system has a call for that, and never traverses a symlink at the leaf. Unlike
+// futimes(2) it keeps the full nanosecond resolution the client's 100 ns FILETIME
+// deserves — a microsecond rounding would make the mtime the client reads back
+// differ from the one it set.
 func setTimesOnOpen(open *Open, atime, mtime time.Time) error {
 	ts := []unix.Timespec{
 		unix.NsecToTimespec(atime.UnixNano()),
 		unix.NsecToTimespec(mtime.UnixNano()),
 	}
-	return unix.UtimesNanoAt(unix.AT_FDCWD, open.Path, ts, unix.AT_SYMLINK_NOFOLLOW)
+	return setTimes(open, ts)
+}
+
+// setTimesByPath is setTimes for a handle or a system without a descriptor to do
+// it with.
+func setTimesByPath(open *Open, ts []unix.Timespec) error {
+	return open.withPath(func(path string, _ os.FileInfo) error {
+		return unix.UtimesNanoAt(unix.AT_FDCWD, path, ts, unix.AT_SYMLINK_NOFOLLOW)
+	})
 }
 
 func decodeUTF16LE(b []byte) string {
@@ -2279,6 +2305,8 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		d.respondError(rw, hdr, smb2.StatusInvalidParameter, sess)
 		return true
 	}
+	// The name is needed until the end, and it has to follow renames until then.
+	defer untrackName(open)
 	// Drop the share-mode reservation before anything below can return early.
 	// CLOSE has several error exits (a failed stream flush, a failed
 	// delete-on-close) and the handle is out of the session table on every one
@@ -2300,6 +2328,19 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		d.Conn.Durable.Remove(open.DurableClientGuid, open.DurableCreateGuid)
 	}
 	deleteErr := open.deleteOnClose()
+	// The attributes for the response, while the descriptor is there to ask.
+	//
+	// A handle whose name was just removed has none to echo. For a symlink a stat
+	// would find the target, alive and well, and echo its size and times for a file
+	// the client has just been told is gone. Leave resp zeroed and let
+	// closeAttribsUsable keep POSTQUERY_ATTRIB off.
+	var st os.FileInfo
+	var born time.Time
+	if !open.DeleteOnClose && !open.IsPipe && !open.IsStream {
+		st, _ = open.stat()
+		// F9: use btime for CreationTime in CLOSE response when available.
+		born, _ = open.birth()
+	}
 	if open.File != nil {
 		if d.locks != nil {
 			d.locks.releaseAll(open)
@@ -2328,14 +2369,16 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 			if deleteErr != nil && !errors.Is(deleteErr, errXattrUnsupported) {
 				// The client asked for the stream to be gone; if it isn't,
 				// say so rather than reporting a delete that never happened.
-				d.Log.Warn("stream delete-on-close failed", "path", open.Path, "stream", open.StreamName, "err", deleteErr)
+				d.Log.Warn("stream delete-on-close failed", "path", open.path(), "stream", open.StreamName, "err", deleteErr)
 				d.respondError(rw, hdr, statusFromErr(deleteErr), sess)
 				return true
 			}
 		} else if open.streamSynthetic && !open.streamWritten {
 			// A fabricated blob (e.g. empty AFP_AfpInfo) the client only read —
 			// don't persist it, so we don't litter the file with metadata xattrs.
-		} else if err := writeStreamXattr(open.Path, open.StreamName, open.streamBuf); err != nil && !errors.Is(err, errXattrUnsupported) {
+		} else if err := open.withPath(func(path string, _ os.FileInfo) error {
+			return writeStreamXattr(path, open.StreamName, open.streamBuf)
+		}); err != nil && !errors.Is(err, errXattrUnsupported) {
 			// This is the only point at which stream bytes reach disk, so a
 			// swallowed error here loses everything the client wrote while
 			// CLOSE still reports SUCCESS. Every failure must be surfaced.
@@ -2343,7 +2386,7 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 			// Linux user.* xattrs are size-limited (~64 KiB on ext4). A resource
 			// fork larger than that yields E2BIG — map to STATUS_DISK_FULL,
 			// which is the closest "your data did not fit" status.
-			d.Log.Warn("stream flush failed", "path", open.Path, "stream", open.StreamName, "err", err)
+			d.Log.Warn("stream flush failed", "path", open.path(), "stream", open.StreamName, "err", err)
 			if errors.Is(err, syscall.E2BIG) {
 				d.respondError(rw, hdr, smb2.StatusDiskFull, sess)
 				return true
@@ -2379,24 +2422,12 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 		d.respondError(rw, hdr, statusFromErr(deleteErr), sess)
 		return true
 	}
-	// A handle whose name was just removed has no attributes to echo. This used
-	// to fall out of the Lstat below failing, which is no longer guaranteed: when
-	// the name was a symlink, unlinking it leaves open.Path — the target — alive
-	// and well, and stat'ing it would echo the surviving target's size and times
-	// for a file the client has just been told is gone. Leave resp zeroed and let
-	// closeAttribsUsable keep POSTQUERY_ATTRIB off, which is exactly what
-	// happened for every non-symlink delete before.
-	var st os.FileInfo
-	if !open.DeleteOnClose {
-		st, _ = os.Lstat(open.Path)
-	}
 	resp := smb2.CloseResponse{}
 	if st != nil {
 		mt := filetimeFromTime(st.ModTime())
-		// F9: use btime for CreationTime in CLOSE response when available.
 		ct := mt
-		if bt, ok := birthTime(open.Path); ok {
-			ct = filetimeFromTime(bt)
+		if !born.IsZero() {
+			ct = filetimeFromTime(born)
 		}
 		resp.CreationTime = ct
 		resp.LastAccessTime = mt
@@ -2410,8 +2441,8 @@ func (d *Dispatcher) handleClose(rw io.ReadWriter, hdr smb2.Header, body []byte,
 			resp.FileAttributes = smb2.FileAttrNormal
 		}
 	}
-	// A failed Lstat (deleted by DELETE_ON_CLOSE, or the name vanished under
-	// us) leaves resp zeroed, and the guard keeps the flag off — the client
+	// A failed stat (deleted by DELETE_ON_CLOSE, or a directory that vanished
+	// under us) leaves resp zeroed, and the guard keeps the flag off — the client
 	// then asks for the attributes itself instead of trusting a lie.
 	if closeAttribsUsable(req, resp) {
 		resp.Flags = smb2.CloseFlagPostQueryAttrib
@@ -2453,7 +2484,7 @@ func (d *Dispatcher) handleQueryDirectory(rw io.ReadWriter, hdr smb2.Header, bod
 		return true
 	}
 	d.Log.Debug("query-dir",
-		"path", open.Path,
+		"path", open.path(),
 		"info_class", req.FileInformationClass,
 		"flags", req.Flags,
 		"pattern", req.FileName,
@@ -2476,41 +2507,27 @@ func (d *Dispatcher) handleQueryDirectory(rw io.ReadWriter, hdr smb2.Header, bod
 	// garbage; MS-SMB2 §3.3.5.18 mandates STATUS_INVALID_INFO_CLASS instead.
 	if !supportedDirInfoClass(req.FileInformationClass) {
 		d.Log.Warn("query-dir: unsupported info class",
-			"class", req.FileInformationClass, "path", open.Path)
+			"class", req.FileInformationClass, "path", open.path())
 		d.respondError(rw, hdr, smb2.StatusInvalidInfoClass, sess)
 		return true
 	}
 	if req.Flags&smb2.QueryDirRestartScans != 0 || open.dirEntries == nil {
-		entries, err := os.ReadDir(open.Path)
+		dirPath, dirInfo, entries, err := readDirOf(open)
 		if err != nil {
-			d.Log.Warn("query-dir: ReadDir failed", "path", open.Path, "err", err, "status", statusFromErr(err))
+			d.Log.Warn("query-dir: ReadDir failed", "path", open.path(), "err", err, "status", statusFromErr(err))
 			d.respondError(rw, hdr, statusFromErr(err), sess)
 			return true
 		}
 		// Prepend synthetic "." and ".." entries — Windows/macOS clients expect
-		// them. Both stats can fail even though the ReadDir above succeeded
-		// (the directory may be renamed or removed in between), and a nil
-		// os.FileInfo baked into a syntheticDirEntry is later dereferenced
-		// during record encoding, panicking the server. Omit an entry we
-		// cannot stat rather than carrying a nil through.
+		// them. The parent may have no stat (the directory can be renamed or
+		// removed in between); ".." then gets the directory's own.
 		all := make([]os.DirEntry, 0, len(entries)+2)
-		dirInfo, dirErr := os.Lstat(open.Path)
-		if dirErr == nil {
-			all = append(all, syntheticDirEntry{name: ".", info: dirInfo})
-		} else {
-			d.Log.Warn("query-dir: cannot stat directory, omitting \".\"", "path", open.Path, "err", dirErr)
-		}
-		parentInfo, parentErr := os.Lstat(filepath.Dir(open.Path))
+		all = append(all, syntheticDirEntry{name: ".", info: dirInfo})
+		parentInfo, parentErr := os.Lstat(filepath.Dir(dirPath))
 		if parentErr != nil {
-			// Fall back to the directory's own info — but only when that stat
-			// actually succeeded, otherwise ".." is omitted too.
-			parentInfo, parentErr = dirInfo, dirErr
+			parentInfo = dirInfo
 		}
-		if parentErr == nil {
-			all = append(all, syntheticDirEntry{name: "..", info: parentInfo})
-		} else {
-			d.Log.Warn("query-dir: cannot stat parent, omitting \"..\"", "path", open.Path, "err", parentErr)
-		}
+		all = append(all, syntheticDirEntry{name: "..", info: parentInfo})
 		all = append(all, entries...)
 
 		// Apply pattern filter (SMB-style glob). Hide names containing `:` so
@@ -2540,15 +2557,16 @@ func (d *Dispatcher) handleQueryDirectory(rw io.ReadWriter, hdr smb2.Header, bod
 				filtered = append(filtered, e)
 			}
 		}
-		open.dirEntries = filtered
+		open.dirEntries, open.dirPath = filtered, dirPath
 		open.dirSent = 0
 		d.Log.Debug("query-dir: enumerated",
-			"path", open.Path,
+			"path", open.path(),
 			"total", len(all),
 			"matched", len(filtered),
 			"pattern", pattern,
 		)
 	}
+	open.followDirEntries()
 
 	// Empty result on a fresh enumeration → STATUS_NO_SUCH_FILE.
 	// Empty result on a continuation → STATUS_NO_MORE_FILES.
@@ -2596,13 +2614,54 @@ func (d *Dispatcher) handleQueryDirectory(rw io.ReadWriter, hdr smb2.Header, bod
 		// MS-SMB2 §3.3.5.18 requires STATUS_INFO_LENGTH_MISMATCH so the
 		// client retries with a buffer big enough for one record.
 		d.Log.Warn("query-dir: output buffer too small for one entry",
-			"path", open.Path, "buf_len", req.OutputBufferLength)
+			"path", open.path(), "buf_len", req.OutputBufferLength)
 		d.respondError(rw, hdr, smb2.StatusInfoLengthMismatch, sess)
 		return true
 	}
 	d.respondSuccess(rw, hdr, sess, smb2.EncodeQueryDirectoryResponse(smb2.QueryDirectoryResponse{Buffer: buf}))
 	return true
 }
+
+// readDirOf reads the directory behind a handle, sorted by name. A rename waits
+// only until the directory is open, not until it is read.
+func readDirOf(open *Open) (path string, info os.FileInfo, entries []os.DirEntry, err error) {
+	var f *os.File
+	err = open.withPath(func(p string, i os.FileInfo) (err error) {
+		path, info = p, i
+		f, err = os.Open(p)
+		return err
+	})
+	if err != nil {
+		return "", nil, nil, err
+	}
+	defer f.Close()
+	entries, err = f.ReadDir(-1)
+	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return path, info, entries, err
+}
+
+// followDirEntries repairs the entries of an enumeration whose directory was
+// renamed since: they stat themselves by the path they were read from.
+func (o *Open) followDirEntries() {
+	path := o.path()
+	if o.dirPath == path || o.dirPath == "" {
+		return
+	}
+	for i, e := range o.dirEntries {
+		if _, ok := e.(syntheticDirEntry); !ok {
+			o.dirEntries[i] = movedDirEntry{DirEntry: e, path: filepath.Join(path, e.Name())}
+		}
+	}
+	o.dirPath = path
+}
+
+// movedDirEntry is an entry of a directory that was renamed after it was read.
+type movedDirEntry struct {
+	os.DirEntry
+	path string
+}
+
+func (e movedDirEntry) Info() (os.FileInfo, error) { return os.Lstat(e.path) }
 
 // matchSMBPattern lives in wildcard.go: SMB search patterns use the DOS
 // grammar (only `*` and `?` are metacharacters), not shell globbing, and they
@@ -2886,6 +2945,7 @@ func encodeDirEntriesLimited(open *Open, maxBytes int, infoClass uint8, limit in
 	// Start offset of the record appended most recently, so the chain is linked
 	// in constant time per record rather than by re-walking it.
 	prevStart := 0
+	dirPath := open.path()
 	var xattrNames [1024]byte
 	for i := open.dirSent; i < len(open.dirEntries) && encoded < limit; i++ {
 		ent := open.dirEntries[i]
@@ -2924,7 +2984,7 @@ func encodeDirEntriesLimited(open *Open, maxBytes int, infoClass uint8, limit in
 		)
 		maxAccess := shareAccess
 		if useAAPL && info != nil {
-			entryPath := filepath.Join(open.Path, name)
+			entryPath := filepath.Join(dirPath, name)
 			// Per-file maximal access rather than the share-wide constant.
 			// macOS seeds a vnode's max-access cache straight from this field
 			// (smb_smb_2.c sets FA_MAX_ACCESS_VALID from it), so a listing
@@ -3256,15 +3316,20 @@ func (d *Dispatcher) handleQueryInfo(rw io.ReadWriter, hdr smb2.Header, body []b
 	d.Log.Debug("query-info",
 		"info_type", req.InfoType,
 		"info_class", req.FileInfoClass,
-		"path", open.Path,
+		"path", open.path(),
 	)
 
 	switch req.InfoType {
 	case smb2.InfoTypeFile:
-		info := openFileInfo(open)
+		info, err := openFileInfo(open)
+		if err != nil {
+			d.Log.Warn("query-info: cannot stat the file", "class", req.FileInfoClass, "path", open.path(), "err", err)
+			d.respondError(rw, hdr, statusFromErr(err), sess)
+			return true
+		}
 		buf, ok := encodeFileInfo(req.FileInfoClass, info, open)
 		if !ok {
-			d.Log.Warn("query-info: unsupported file info class", "class", req.FileInfoClass, "path", open.Path)
+			d.Log.Warn("query-info: unsupported file info class", "class", req.FileInfoClass, "path", open.path())
 			d.respondError(rw, hdr, smb2.StatusNotSupported, sess)
 			return true
 		}
@@ -3273,7 +3338,7 @@ func (d *Dispatcher) handleQueryInfo(rw io.ReadWriter, hdr smb2.Header, body []b
 	case smb2.InfoTypeFilesystem:
 		buf, ok := encodeFsInfo(req.FileInfoClass, open)
 		if !ok {
-			d.Log.Warn("query-info: unsupported fs info class", "class", req.FileInfoClass, "path", open.Path)
+			d.Log.Warn("query-info: unsupported fs info class", "class", req.FileInfoClass, "path", open.path())
 			d.respondError(rw, hdr, smb2.StatusNotSupported, sess)
 			return true
 		}
@@ -3289,12 +3354,15 @@ func (d *Dispatcher) handleQueryInfo(rw io.ReadWriter, hdr smb2.Header, body []b
 	}
 }
 
-func openFileInfo(o *Open) os.FileInfo {
-	if o.IsStream {
-		return streamFileInfo{name: o.StreamName, size: int64(len(o.streamBuf))}
+// openFileInfo returns nil for a pipe, which has none.
+func openFileInfo(o *Open) (os.FileInfo, error) {
+	switch {
+	case o.IsPipe:
+		return nil, nil
+	case o.IsStream:
+		return streamFileInfo{name: o.StreamName, size: int64(len(o.streamBuf))}, nil
 	}
-	info, _ := os.Lstat(o.Path)
-	return info
+	return o.stat()
 }
 
 // fileIDFor returns the identifier this server reports for a handle. It is the
@@ -3312,7 +3380,7 @@ func openFileInfo(o *Open) os.FileInfo {
 //
 // Named-stream handles carry a synthetic streamFileInfo with no syscall.Stat_t
 // behind it, so they have no inode of their own; we fall back to the inode of
-// the base file the stream hangs off (o.Path is the base file even for a stream
+// the base file the stream hangs off (which is what o.stat describes for a stream
 // Open). That matches NTFS, where every stream of a file shares the file's MFT
 // record number, and it keeps a stream handle from reporting 0 — a zero id tells
 // the client the server has no usable File IDs and makes it stop trusting them.
@@ -3321,8 +3389,8 @@ func fileIDFor(info os.FileInfo, o *Open) uint64 {
 		return ino
 	}
 	// Synthetic FileInfo (named streams): report the base file's inode.
-	if o != nil && o.Path != "" {
-		if st, err := os.Lstat(o.Path); err == nil {
+	if o != nil && !o.IsPipe {
+		if st, err := o.stat(); err == nil {
 			if _, ino := unixModeAndInode(st); ino != 0 {
 				return ino
 			}
@@ -3341,8 +3409,8 @@ func encodeFileInfo(class uint8, info os.FileInfo, o *Open) ([]byte, bool) {
 	// (e.g. tmpfs, older kernels < 4.11, or filesystems that don't populate
 	// stx_btime). LastAccess / LastWrite / ChangeTime remain as ModTime.
 	ctime := t
-	if o != nil && o.Path != "" && !o.IsStream {
-		if bt, ok := birthTime(o.Path); ok {
+	if o != nil && !o.IsPipe && !o.IsStream {
+		if bt, ok := o.birth(); ok {
 			ctime = filetimeFromTime(bt)
 		}
 	}
@@ -3384,7 +3452,11 @@ func encodeFileInfo(class uint8, info os.FileInfo, o *Open) ([]byte, bool) {
 		// Encode the persisted EAs as a FILE_FULL_EA_INFORMATION list. An empty
 		// list (no EAs, or a filesystem without xattr support) is a valid
 		// zero-length buffer — what NTFS returns for "no EAs".
-		eas, err := listEAs(o.Path)
+		var eas []eaInfo
+		err := o.withRef(func(r fileRef) (err error) {
+			eas, err = listEAs(r)
+			return err
+		})
 		if err != nil {
 			return []byte{}, true
 		}
@@ -3432,16 +3504,22 @@ func encodeFileInfo(class uint8, info os.FileInfo, o *Open) ([]byte, bool) {
 		// data stream) — encodeStreamInfoList drops the ::$DATA entry for one,
 		// so a folder carrying Finder metadata enumerates it here instead of
 		// always claiming it has no streams at all.
-		return encodeStreamInfoList(o.Path, info.Size()), true
+		var streams []streamInfo
+		_ = o.withRef(func(r fileRef) (err error) {
+			streams, err = listStreams(r)
+			return err
+		})
+		base, err := o.stat()
+		return encodeStreamInfoList(streams, err == nil && base.IsDir(), info.Size()), true
 	case smb2.FileNameInformation:
 		// FileNameLength(4) + FileName(N) — return basename.
-		nameU16 := utf16leName(filepath.Base(o.Path))
+		nameU16 := utf16leName(filepath.Base(o.path()))
 		out := make([]byte, 4+len(nameU16))
 		binary.LittleEndian.PutUint32(out[0:], uint32(len(nameU16)))
 		copy(out[4:], nameU16)
 		return out, true
 	case smb2.FileAllInformation:
-		nameU16 := utf16leName(filepath.Base(o.Path))
+		nameU16 := utf16leName(filepath.Base(o.path()))
 		const fixedHead = 40 + 24 + 8 + 4 + 4 + 8 + 4 + 4 // 96
 		out := make([]byte, fixedHead+4+len(nameU16))
 		size := uint64(info.Size())
@@ -3750,9 +3828,19 @@ func (d *Dispatcher) handleChangeNotify(rw io.ReadWriter, hdr smb2.Header, body 
 	}
 
 	watchTree := req.Flags&smb2.NotifyWatchTree != 0
-	w, err := inotify.NewWatcher(open.Path, watchTree)
+	// The watcher names what it sees by the path it was given, also after a
+	// rename.
+	var root string
+	var w *inotify.Watcher
+	err = open.withPath(func(path string, _ os.FileInfo) error {
+		root = path
+		return nil
+	})
+	if err == nil {
+		w, err = inotify.NewWatcher(root, watchTree)
+	}
 	if err != nil {
-		d.Log.Warn("inotify init failed", "path", open.Path, "err", err)
+		d.Log.Warn("inotify init failed", "path", open.path(), "err", err)
 		status := smb2.StatusNotSupported
 		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOSPC) {
 			// The system's limit on inotify instances or watches. It passes when
@@ -3778,7 +3866,7 @@ func (d *Dispatcher) handleChangeNotify(rw io.ReadWriter, hdr smb2.Header, body 
 	// SMB2_WATCH_TREE (without it only the immediate directory is reported)
 	// and the client's CompletionFilter.
 	accept := func(ev inotify.InotifyEvent) (smb2.NotifyEntry, bool) {
-		rel, err := filepath.Rel(open.Path, ev.Path)
+		rel, err := filepath.Rel(root, ev.Path)
 		if err != nil {
 			return smb2.NotifyEntry{}, false
 		}

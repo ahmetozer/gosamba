@@ -235,7 +235,7 @@ func TestFileID_StreamHandleUsesBaseFileInode(t *testing.T) {
 	}
 	open := &Open{Path: base, IsStream: true, StreamName: "mystream", streamBuf: []byte("meta")}
 
-	info := openFileInfo(open)
+	info, _ := openFileInfo(open)
 	if _, ok := info.(streamFileInfo); !ok {
 		t.Fatalf("openFileInfo on a stream returned %T, want streamFileInfo", info)
 	}

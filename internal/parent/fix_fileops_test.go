@@ -571,24 +571,20 @@ func (errNoErrno) Error() string { return "something went wrong" }
 // treat a stale copy as up to date indefinitely.
 func TestFileOps_SetInfoBasicReportsChtimesFailure(t *testing.T) {
 	shareDir := t.TempDir()
-	p := filepath.Join(shareDir, "f.txt")
-	if err := os.WriteFile(p, []byte("body"), 0644); err != nil {
+	p := filepath.Join(shareDir, "dir")
+	if err := os.Mkdir(p, 0755); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.OpenFile(p, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
 
 	d, sess, tree := newTestDispatcher(t, shareDir)
-	open := &Open{Path: p, File: f, Tree: tree, GrantedAccess: 0x001F01FF}
+	open := &Open{Path: p, IsDir: true, Tree: tree, GrantedAccess: 0x001F01FF}
 	if _, err := rand.Read(open.FileID[:]); err != nil {
 		t.Fatal(err)
 	}
 	sess.AddOpen(open)
 
-	// The path disappears under the handle; setting times can no longer work.
+	// The directory disappears under the handle, which has no descriptor to
+	// keep it, so setting times can no longer work.
 	if err := os.Remove(p); err != nil {
 		t.Fatal(err)
 	}

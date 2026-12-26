@@ -5,11 +5,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 )
 
-// Deleting and renaming by name.
+// Deleting and renaming by name, and what a rename means for other handles.
 //
 // POSIX has no way to unlink or rename an open file: both take a path, and by
 // the time they run another client may have moved the file away and put a newer
@@ -19,10 +20,68 @@ import (
 // never takes a name away from an existing file, so a name that passed the check
 // stays. What remains is a process outside this server that swaps the file in
 // the few microseconds between the check and the call.
+//
+// A rename also moves the file for every other handle on it, and a renamed
+// directory moves everything below it. Files follow by themselves as long as the
+// descriptor is used. The paths of all handles are kept up to date for the rest:
+// deletes and renames, names in answers, and directories and streams, which have
+// no descriptor. Those act on their path only while no rename can run and after
+// the same check; see withPath.
 
-// nameLocks holds one *sync.Mutex per filesystem, by device number. A rename
-// never crosses filesystems, and a slow disk must not hold up the others.
+// nameLocks holds one *sync.RWMutex per filesystem, by device number. A rename
+// never crosses filesystems, and a slow disk must not hold up the others. Deletes
+// and renames take it exclusively.
 var nameLocks sync.Map
+
+func nameLock(of os.FileInfo) *sync.RWMutex {
+	_, dev := unixInodeAndDev(of)
+	l, _ := nameLocks.LoadOrStore(dev, new(sync.RWMutex))
+	return l.(*sync.RWMutex)
+}
+
+// openNames has every handle on a disk share, and its lock guards their Path and
+// LinkPath. It is held for work in memory only, and no other lock is taken under
+// it.
+var openNames = struct {
+	sync.RWMutex
+	opens map[*Open]struct{}
+}{opens: make(map[*Open]struct{})}
+
+// trackName lets renames through other handles reach o. CREATE calls it before it
+// opens the file, so that no rename is missed, and every end of a handle calls
+// untrackName.
+func trackName(o *Open) {
+	openNames.Lock()
+	defer openNames.Unlock()
+	openNames.opens[o] = struct{}{}
+}
+
+func untrackName(o *Open) {
+	openNames.Lock()
+	defer openNames.Unlock()
+	delete(openNames.opens, o)
+}
+
+// moveNames gives o and every other handle on from, or on something below it, its
+// new path. The caller holds the name lock, so nobody acts on the old one.
+func (o *Open) moveNames(from, to string) {
+	move := func(path *string) {
+		rest, ok := strings.CutPrefix(*path, from)
+		if ok && (rest == "" || rest[0] == filepath.Separator) {
+			*path = to + rest
+		}
+	}
+	openNames.Lock()
+	defer openNames.Unlock()
+	move(&o.Path)
+	move(&o.LinkPath)
+	for other := range openNames.opens {
+		if other != o {
+			move(&other.Path)
+			move(&other.LinkPath)
+		}
+	}
+}
 
 // lockName takes the lock for the object that o's name leads to and reports
 // whether the name still leads to what CREATE opened. The caller unlocks either
@@ -37,24 +96,62 @@ func (o *Open) lockName() (unlock func(), err error) {
 			return func() {}, err
 		}
 	}
-	_, dev := unixInodeAndDev(want)
-	l, _ := nameLocks.LoadOrStore(dev, new(sync.Mutex))
-	mu := l.(*sync.Mutex)
+	mu := nameLock(want)
 	mu.Lock()
+	_, err = o.checkName(o.namePath(), want)
+	return mu.Unlock, err
+}
 
-	now, err := os.Lstat(o.namePath())
+// checkName fails with fs.ErrNotExist unless path leads to want, which is
+// o.nameInfo or comes from o's descriptor.
+func (o *Open) checkName(path string, want os.FileInfo) (os.FileInfo, error) {
+	now, err := os.Lstat(path)
 	if err != nil {
-		return mu.Unlock, err
+		return nil, err
 	}
 	if !os.SameFile(want, now) {
-		return mu.Unlock, fs.ErrNotExist
+		return nil, fs.ErrNotExist
 	}
-	if o.nameInfo != nil {
-		if birth, _ := birthTime(o.namePath()); !birth.Equal(o.nameBirth) {
-			return mu.Unlock, fs.ErrNotExist
+	if want == o.nameInfo {
+		if birth, _ := birthTime(path); !birth.Equal(o.nameBirth) {
+			return nil, fs.ErrNotExist
 		}
 	}
-	return mu.Unlock, nil
+	return now, nil
+}
+
+// withPath runs fn on the path of the object that the handle reads and writes,
+// and on what Lstat says about it. No delete or rename of this server runs
+// meanwhile, so fn should be quick and must not use withPath or lockName itself.
+// It fails with fs.ErrNotExist if the object is gone.
+func (o *Open) withPath(fn func(path string, info os.FileInfo) error) error {
+	var want os.FileInfo
+	switch {
+	case o.File != nil:
+		var err error
+		if want, err = o.File.Stat(); err != nil {
+			return err
+		}
+	case !o.viaLink():
+		want = o.nameInfo
+	}
+	mu := nameLock(want)
+	mu.RLock()
+	defer mu.RUnlock()
+
+	path := o.path()
+	var info os.FileInfo
+	var err error
+	if want != nil {
+		info, err = o.checkName(path, want)
+	} else {
+		// Behind a link to a directory: nameInfo describes the link.
+		info, err = os.Lstat(path)
+	}
+	if err != nil {
+		return err
+	}
+	return fn(path, info)
 }
 
 // deleteOnClose removes what the client marked for deletion. Every way a handle
@@ -75,6 +172,10 @@ func (o *Open) deleteOnClose() error {
 	// target (see Open.LinkPath). Unlinking open.Path here is what made
 	// deleting a symlink over SMB delete the file it pointed at — and, for a
 	// link to a directory, delete the directory and everything in it.
+	//
+	// Another handle can rename it until the lock is held.
+	unlock, err := o.lockName()
+	defer unlock()
 	victim := o.namePath()
 	// Never let DELETE_ON_CLOSE on the tree root remove the shared
 	// directory itself — that would take the whole share offline. The
@@ -89,11 +190,9 @@ func (o *Open) deleteOnClose() error {
 		filepath.Clean(victim) == filepath.Clean(o.Tree.Share.Path) {
 		return &os.PathError{Op: "refusing to delete the share root", Path: victim, Err: syscall.EACCES}
 	}
-	unlock, err := o.lockName()
-	defer unlock()
 	if err == nil {
 		if o.IsStream {
-			err = removeStreamXattr(o.Path, o.StreamName)
+			err = removeStreamXattr(victim, o.StreamName)
 		} else {
 			err = os.Remove(victim)
 		}
@@ -147,21 +246,18 @@ func (o *Open) rename(newPath string, replace bool) error {
 	if err != nil {
 		return err
 	}
+	from := o.namePath()
 	if replace {
-		err = os.Rename(o.namePath(), newPath)
+		err = os.Rename(from, newPath)
 	} else {
-		err = renameNoReplace(o.namePath(), newPath)
+		err = renameNoReplace(from, newPath)
 	}
 	if err != nil {
 		return err
 	}
 	// Only the name moved. A link handle keeps reading and writing the same
-	// target, so Path must not be touched — the new name is the link's.
-	if o.LinkPath != "" {
-		o.LinkPath = newPath
-	} else {
-		o.Path = newPath
-	}
+	// target, and its Path stays, because that is not the name that moved.
+	o.moveNames(from, newPath)
 	if o.nameInfo != nil {
 		// Some FUSE filesystems derive the inode number from the path.
 		if now, err := os.Lstat(newPath); err == nil {

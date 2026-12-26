@@ -255,7 +255,7 @@ func (d *Dispatcher) restoreLocks(open *Open, snap []lockRange) {
 	for _, r := range snap {
 		if err := d.locks.applyLock(open, r.start, r.length, r.kind()); err != nil {
 			d.Log.Warn("lock: rollback could not restore a pre-existing lock",
-				"path", open.Path, "offset", r.start, "length", r.length, "err", err)
+				"path", open.path(), "offset", r.start, "length", r.length, "err", err)
 		}
 	}
 }
@@ -358,7 +358,7 @@ func (d *Dispatcher) awaitLock(rw io.ReadWriter, hdr smb2.Header, sess *Session,
 			d.sendAsync(rw, hdr, sess, asyncID, smb2.StatusCancelled, interimLockBody)
 			return
 		case <-timeout.C:
-			d.Log.Debug("lock: blocking request timed out", "path", open.Path)
+			d.Log.Debug("lock: blocking request timed out", "path", open.path())
 			d.sendAsync(rw, hdr, sess, asyncID, smb2.StatusLockNotGranted, interimLockBody)
 			return
 		}

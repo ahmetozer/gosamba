@@ -3,6 +3,7 @@
 package parent
 
 import (
+	"os"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -16,6 +17,19 @@ func birthTime(path string) (time.Time, bool) {
 	if err := unix.Lstat(path, &st); err != nil {
 		return time.Time{}, false
 	}
+	return statBirth(&st)
+}
+
+// birthTimeOf is birthTime for an open file.
+func birthTimeOf(f *os.File) (time.Time, bool) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return time.Time{}, false
+	}
+	return statBirth(&st)
+}
+
+func statBirth(st *unix.Stat_t) (time.Time, bool) {
 	bt := st.Btim
 	if bt.Sec == 0 && bt.Nsec == 0 {
 		return time.Time{}, false

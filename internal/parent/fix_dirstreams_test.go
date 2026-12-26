@@ -231,7 +231,7 @@ func TestDirStream_StreamInformation(t *testing.T) {
 	}
 
 	// Also check that listStreams itself sees it (the `xattr -l <dir>` path).
-	streams, err := listStreams(sub)
+	streams, err := listStreams(fileRef{path: sub})
 	if err != nil {
 		t.Fatalf("listStreams on a directory: %v", err)
 	}
@@ -342,7 +342,7 @@ func TestDirStream_ContainmentStillEnforced(t *testing.T) {
 			t.Fatalf("stream CREATE on %q escaped the share", name)
 		}
 	}
-	if names, err := listXattrNames(victim); err == nil {
+	if names, err := listXattrNames(fileRef{path: victim}); err == nil {
 		for _, n := range names {
 			if n == "user.gosamba.ads.tag" {
 				t.Fatal("a stream write landed outside the share")

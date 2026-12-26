@@ -251,6 +251,7 @@ func releaseOpen(o *Open) {
 	// The handle is gone for good, so its share-mode reservation goes with it.
 	sharedShareModes.release(o)
 	o.deleteOnRelease()
+	untrackName(o)
 	if o.File == nil {
 		return
 	}
@@ -556,7 +557,7 @@ func (d *Dispatcher) handleDurableReconnect(rw io.ReadWriter, hdr smb2.Header, s
 	if !d.Conn.Durable.Register(open.DurableClientGuid, open.DurableCreateGuid, open, open.DurableTimeout, tree.Share.Name, sess.User.Name) {
 		open.IsDurable = false
 		d.Log.Warn("durable handle re-registration refused after reconnect; handle is not reclaimable",
-			"path", open.Path, "share", tree.Share.Name)
+			"path", open.path(), "share", tree.Share.Name)
 	}
 
 	// Build the response contexts. The two reconnect versions are governed by
@@ -638,7 +639,7 @@ func (d *Dispatcher) handleCreateReplay(rw io.ReadWriter, hdr smb2.Header, sess 
 		d.respondError(rw, hdr, smb2.StatusDuplicateObjectID, sess)
 		return true
 	}
-	d.Log.Debug("create replayed", "path", open.Path, "share", tree.Share.Name)
+	d.Log.Debug("create replayed", "path", open.path(), "share", tree.Share.Name)
 
 	info, _ := open.stat()
 	diskFileID, volumeID := unixInodeAndDev(info)
@@ -674,7 +675,7 @@ func (d *Dispatcher) adoptOpen(rw io.Writer, hdr smb2.Header, sess *Session, tre
 	// back — nothing else can reach it now, and it has not been registered
 	// again, so there is no new durable entry either.
 	d.Log.Warn("session torn down under a durable reconnect; releasing the reclaimed handle",
-		"path", open.Path, "share", tree.Share.Name)
+		"path", open.path(), "share", tree.Share.Name)
 	releaseOpen(open)
 	open.File = nil
 	d.respondError(rw, hdr, smb2.StatusUserSessionDeleted, sess)
@@ -783,7 +784,7 @@ func (d *Dispatcher) applyDurableAndLease(open *Open, dq durableRequest, lr leas
 			// The CREATE still succeeds, just without durability; the client
 			// re-opens by path after a disconnect instead of reclaiming.
 			d.Log.Warn("durable handle request refused: CreateGuid is in use by a live open",
-				"path", open.Path, "share", shareName, "user", userName)
+				"path", open.path(), "share", shareName, "user", userName)
 		}
 	}
 

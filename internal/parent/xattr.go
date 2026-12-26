@@ -68,11 +68,32 @@ func classifyXattrErr(err error) error {
 	return err
 }
 
+// fileRef is a file as a system call takes it: an open descriptor, or a path if
+// there is none.
+type fileRef struct {
+	path string
+	file *os.File
+}
+
+func (r fileRef) getxattr(name string, buf []byte) (int, error) {
+	if r.file != nil {
+		return unix.Fgetxattr(int(r.file.Fd()), name, buf)
+	}
+	return unix.Getxattr(r.path, name, buf)
+}
+
+func (r fileRef) listxattr(buf []byte) (int, error) {
+	if r.file != nil {
+		return unix.Flistxattr(int(r.file.Fd()), buf)
+	}
+	return unix.Listxattr(r.path, buf)
+}
+
 // getxattr reads the full value of a single xattr. A missing attribute returns
 // (nil, nil). ENOTSUP returns errXattrUnsupported.
-func getxattr(path, name string) ([]byte, error) {
+func getxattr(r fileRef, name string) ([]byte, error) {
 	// First size query, then read.
-	size, err := unix.Getxattr(path, name, nil)
+	size, err := r.getxattr(name, nil)
 	if err != nil {
 		if e := classifyXattrErr(err); e == nil {
 			return nil, nil
@@ -84,7 +105,7 @@ func getxattr(path, name string) ([]byte, error) {
 		return []byte{}, nil
 	}
 	buf := make([]byte, size)
-	n, err := unix.Getxattr(path, name, buf)
+	n, err := r.getxattr(name, buf)
 	if err != nil {
 		if e := classifyXattrErr(err); e == nil {
 			return nil, nil
@@ -154,7 +175,7 @@ func readAFPFinderInfo(path string) (fi [finderInfoSize]byte, ok bool) {
 		if !errors.Is(err, unix.ERANGE) {
 			return fi, false
 		}
-		blob, gerr := getxattr(path, streamXattrName(afpInfoStreamName))
+		blob, gerr := getxattr(fileRef{path: path}, streamXattrName(afpInfoStreamName))
 		if gerr != nil || len(blob) < afpInfoFinderOffset+finderInfoSize {
 			return fi, false
 		}
@@ -191,10 +212,10 @@ func appleStreams(path string, buf []byte) (resourceFork, finderInfo bool) {
 	return resourceFork, finderInfo
 }
 
-// listXattrNames enumerates all xattr names on path. A filesystem without xattr
+// listXattrNames enumerates all xattr names on a file. A filesystem without xattr
 // support returns errXattrUnsupported.
-func listXattrNames(path string) ([]string, error) {
-	size, err := unix.Listxattr(path, nil)
+func listXattrNames(r fileRef) ([]string, error) {
+	size, err := r.listxattr(nil)
 	if err != nil {
 		if e := classifyXattrErr(err); e == nil {
 			return nil, nil
@@ -206,7 +227,7 @@ func listXattrNames(path string) ([]string, error) {
 		return nil, nil
 	}
 	buf := make([]byte, size)
-	n, err := unix.Listxattr(path, buf)
+	n, err := r.listxattr(buf)
 	if err != nil {
 		if e := classifyXattrErr(err); e == nil {
 			return nil, nil
@@ -227,7 +248,7 @@ func listXattrNames(path string) ([]string, error) {
 // readStreamXattr returns the persisted bytes for the named stream on path.
 // A stream that was never written returns (nil, nil).
 func readStreamXattr(path, stream string) ([]byte, error) {
-	return getxattr(path, streamXattrName(stream))
+	return getxattr(fileRef{path: path}, streamXattrName(stream))
 }
 
 // writeStreamXattr persists data as the named stream's content. A zero-length
@@ -301,11 +322,11 @@ type streamInfo struct {
 	Size int
 }
 
-// listStreams enumerates persisted ADS streams on path: every xattr under the
+// listStreams enumerates persisted ADS streams on a file: every xattr under the
 // adsXattrPrefix, with the prefix stripped to recover the NTFS stream name and
 // its stored byte size.
-func listStreams(path string) ([]streamInfo, error) {
-	names, err := listXattrNames(path)
+func listStreams(r fileRef) ([]streamInfo, error) {
+	names, err := listXattrNames(r)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +339,7 @@ func listStreams(path string) ([]streamInfo, error) {
 		if stream == "" {
 			continue
 		}
-		size, gerr := unix.Getxattr(path, n, nil)
+		size, gerr := r.getxattr(n, nil)
 		if gerr != nil {
 			if e := classifyXattrErr(gerr); e != nil {
 				return nil, e
@@ -337,27 +358,23 @@ type eaInfo struct {
 }
 
 // setEA persists an extended attribute under "user.<name>".
-func setEA(path, name string, val []byte) error {
-	return classifySetxattrErr(unix.Setxattr(path, eaXattrName(name), val, 0))
-}
-
-// setEAOnFile is setEA against an already-open descriptor. SET_INFO runs on a
-// handle whose file CREATE opened with O_NOFOLLOW; writing the EA through that
-// descriptor keeps the guarantee, whereas the path-based form re-resolves and
-// would follow a symlink swapped in since. f is nil for directory handles,
-// which have no descriptor.
-func setEAOnFile(f *os.File, path, name string, val []byte) error {
-	if f == nil {
-		return setEA(path, name, val)
+//
+// SET_INFO runs on a handle whose file CREATE opened with O_NOFOLLOW; writing the
+// EA through that descriptor keeps the guarantee, whereas the path-based form
+// re-resolves and would follow a symlink swapped in since. Only directory
+// handles, which have no descriptor, use the path.
+func setEA(r fileRef, name string, val []byte) error {
+	if r.file != nil {
+		return classifySetxattrErr(unix.Fsetxattr(int(r.file.Fd()), eaXattrName(name), val, 0))
 	}
-	return classifySetxattrErr(unix.Fsetxattr(int(f.Fd()), eaXattrName(name), val, 0))
+	return classifySetxattrErr(unix.Setxattr(r.path, eaXattrName(name), val, 0))
 }
 
-// listEAs enumerates user EAs on path, EXCLUDING our internal ADS storage
+// listEAs enumerates user EAs on a file, EXCLUDING our internal ADS storage
 // (user.gosamba.ads.*) and any other gosamba-internal names. The returned EA
 // name has the "user." prefix stripped.
-func listEAs(path string) ([]eaInfo, error) {
-	names, err := listXattrNames(path)
+func listEAs(r fileRef) ([]eaInfo, error) {
+	names, err := listXattrNames(r)
 	if err != nil {
 		return nil, err
 	}
@@ -369,7 +386,7 @@ func listEAs(path string) ([]eaInfo, error) {
 		if strings.HasPrefix(n, adsXattrPrefix) {
 			continue // skip our ADS-backing storage
 		}
-		val, gerr := getxattr(path, n)
+		val, gerr := getxattr(r, n)
 		if gerr != nil {
 			return nil, gerr
 		}
@@ -447,19 +464,17 @@ func encodeFullEaList(eas []eaInfo) []byte {
 // (tags, labels, icons) in streams on folders, and `xattr -l <dir>` enumerates
 // them through this list. Returns an empty (not nil) buffer when there is
 // nothing to report, which is a valid "no streams" answer.
-func encodeStreamInfoList(path string, fileSize int64) []byte {
+func encodeStreamInfoList(streams []streamInfo, isDir bool, fileSize int64) []byte {
 	type sentry struct {
 		name string
 		size int64
 	}
 	var entries []sentry
-	if st, err := os.Lstat(path); err != nil || !st.IsDir() {
+	if !isDir {
 		entries = append(entries, sentry{name: "::$DATA", size: fileSize})
 	}
-	if streams, err := listStreams(path); err == nil {
-		for _, s := range streams {
-			entries = append(entries, sentry{name: ":" + s.Name + ":$DATA", size: int64(s.Size)})
-		}
+	for _, s := range streams {
+		entries = append(entries, sentry{name: ":" + s.Name + ":$DATA", size: int64(s.Size)})
 	}
 
 	out := []byte{}

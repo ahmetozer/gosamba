@@ -30,7 +30,7 @@ type Tree struct {
 // Open is a single open file/dir handle within a Session.
 type Open struct {
 	FileID        [16]byte
-	Path          string // OS-absolute path (the base file, even for streams)
+	Path          string // OS-absolute path (the base file, even for streams); see path()
 	IsDir         bool
 	IsPipe        bool     // virtual handle on IPC$ (srvsvc, lsarpc, etc.)
 	PipeName      string   // e.g. "srvsvc" — set on IPC$ pipe opens
@@ -56,9 +56,7 @@ type Open struct {
 	// renaming one rename the target. POSIX draws the line in exactly this
 	// place: open(2) follows the final symlink, unlink(2) and rename(2) do not.
 	//
-	// Only namePath() reads this field, and only those two operations call
-	// namePath(), so an empty LinkPath leaves every pre-existing code path
-	// working off Path exactly as before.
+	// Whether it is empty never changes. The path does; see path().
 	LinkPath string
 
 	// nameInfo and nameBirth describe what the name led to when CREATE opened
@@ -112,8 +110,10 @@ type Open struct {
 	// some clients).
 	pipeOut []byte
 
-	// Directory enumeration state (for repeated QUERY_DIRECTORY calls).
+	// Directory enumeration state (for repeated QUERY_DIRECTORY calls). dirPath
+	// is where the entries were read.
 	dirEntries []os.DirEntry
+	dirPath    string
 	dirSent    int
 	dirRestart bool
 
@@ -146,18 +146,65 @@ type Open struct {
 // and the overwhelming majority after it — LinkPath is empty and this is just
 // Path.
 func (o *Open) namePath() string {
+	openNames.RLock()
+	defer openNames.RUnlock()
 	if o.LinkPath != "" {
 		return o.LinkPath
 	}
 	return o.Path
 }
 
+// path returns Path. A rename through any other handle of the server can change
+// it, on any connection, so nothing may read the field without openNames. It is
+// good for a message or an answer to the client. To act on the file, use the
+// descriptor or withPath.
+func (o *Open) path() string {
+	openNames.RLock()
+	defer openNames.RUnlock()
+	return o.Path
+}
+
+// viaLink reports whether CREATE reached the object through a symlink.
+func (o *Open) viaLink() bool {
+	openNames.RLock()
+	defer openNames.RUnlock()
+	return o.LinkPath != ""
+}
+
 // stat describes the object the handle reads and writes.
-func (o *Open) stat() (os.FileInfo, error) {
+func (o *Open) stat() (info os.FileInfo, err error) {
 	if o.File != nil {
 		return o.File.Stat()
 	}
-	return os.Lstat(o.Path)
+	err = o.withPath(func(_ string, now os.FileInfo) error {
+		info = now
+		return nil
+	})
+	return info, err
+}
+
+// birth returns when the object the handle reads and writes was created.
+func (o *Open) birth() (t time.Time, ok bool) {
+	switch {
+	case o.File != nil:
+		return birthTimeOf(o.File)
+	case o.nameInfo != nil && !o.viaLink():
+		return o.nameBirth, !o.nameBirth.IsZero()
+	}
+	_ = o.withPath(func(path string, _ os.FileInfo) error {
+		t, ok = birthTime(path)
+		return nil
+	})
+	return t, ok
+}
+
+// withRef runs fn on the object the handle reads and writes: by its descriptor,
+// or else like withPath.
+func (o *Open) withRef(fn func(fileRef) error) error {
+	if o.File != nil {
+		return fn(fileRef{file: o.File})
+	}
+	return o.withPath(func(path string, _ os.FileInfo) error { return fn(fileRef{path: path}) })
 }
 
 // Session holds per-SMB-session state once auth completes.

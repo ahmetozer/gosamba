@@ -3,6 +3,7 @@
 package parent
 
 import (
+	"os"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -14,8 +15,17 @@ import (
 // valid birth time, and (zero, false) when btime is unavailable (older kernels,
 // tmpfs, or filesystems that don't populate stx_btime).
 func birthTime(path string) (time.Time, bool) {
+	return statxBirth(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW)
+}
+
+// birthTimeOf is birthTime for an open file.
+func birthTimeOf(f *os.File) (time.Time, bool) {
+	return statxBirth(int(f.Fd()), "", unix.AT_EMPTY_PATH)
+}
+
+func statxBirth(dirfd int, path string, flags int) (time.Time, bool) {
 	var stx unix.Statx_t
-	err := unix.Statx(unix.AT_FDCWD, path, unix.AT_STATX_SYNC_AS_STAT|unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BTIME, &stx)
+	err := unix.Statx(dirfd, path, unix.AT_STATX_SYNC_AS_STAT|flags, unix.STATX_BTIME, &stx)
 	if err != nil {
 		return time.Time{}, false
 	}

@@ -202,6 +202,13 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 		access:        requestedAccess(req.DesiredAccess, maxAccess),
 		nameInfo:      baseInfo,
 	}
+	trackName(open)
+	added := false
+	defer func() {
+		if !added {
+			untrackName(open)
+		}
+	}()
 	open.nameBirth, _ = birthTime(osPath)
 	// Load any previously persisted stream content so READ returns it. A stream
 	// that was never written (or a filesystem without xattr support) yields an
@@ -247,6 +254,7 @@ func (d *Dispatcher) handleCreateNamedStream(rw io.ReadWriter, hdr smb2.Header, 
 		d.respondError(rw, hdr, smb2.StatusUserSessionDeleted, sess)
 		return true
 	}
+	added = true
 	d.LastCreatedFileID = open.FileID
 	d.HasLastCreated = true
 
