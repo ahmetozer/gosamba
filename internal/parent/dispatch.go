@@ -614,13 +614,37 @@ func lockOpenForMessage(sess *Session, cmd smb2.Command, body []byte) func() {
 	if open == nil {
 		return nil
 	}
-	if (cmd == smb2.CommandRead || cmd == smb2.CommandWrite) &&
-		!open.IsDir && !open.IsPipe && !open.IsStream {
-		open.mu.RLock()
-		return open.mu.RUnlock
+	if !open.IsDir && !open.IsPipe && !open.IsStream {
+		switch cmd {
+		case smb2.CommandRead, smb2.CommandWrite:
+			open.mu.RLock()
+			return open.mu.RUnlock
+		case smb2.CommandFlush:
+			return lockOpenForFlush(open)
+		}
 	}
 	open.mu.Lock()
 	return open.mu.Unlock
+}
+
+// lockOpenForFlush locks a file handle for a FLUSH. Syncing takes the disk many
+// milliseconds, and reads and writes on the handle go on meanwhile. A CLOSE, or
+// anything else that takes the handle exclusively, still waits for the FLUSH,
+// so the descriptor stays open under it.
+//
+// Taking the lock exclusively for a moment waits for the writes that are
+// already running, so the sync covers them. A second FLUSH must not do that
+// while the first one syncs: a waiting exclusive lock holds up new reads and
+// writes. That is what flushMu is for.
+func lockOpenForFlush(open *Open) func() {
+	open.flushMu.Lock()
+	open.mu.Lock()
+	open.mu.Unlock()
+	open.mu.RLock()
+	return func() {
+		open.mu.RUnlock()
+		open.flushMu.Unlock()
+	}
 }
 
 // respondSuccess emits a STATUS_SUCCESS response with the given body.
@@ -1985,6 +2009,9 @@ func (d *Dispatcher) handleWrite(rw io.ReadWriter, hdr smb2.Header, body []byte,
 
 // --- FLUSH ---
 
+// syncFile is indirected so that a test can stop a FLUSH while the disk works.
+var syncFile = (*os.File).Sync
+
 func (d *Dispatcher) handleFlush(rw io.ReadWriter, hdr smb2.Header, body []byte, sess *Session) bool {
 	req, err := smb2.DecodeFlushRequest(body)
 	if err != nil {
@@ -1999,7 +2026,7 @@ func (d *Dispatcher) handleFlush(rw io.ReadWriter, hdr smb2.Header, body []byte,
 	if open.File != nil {
 		// A client that is told SUCCESS drops its own copy of the data, so a
 		// failed sync has to reach it.
-		if err := open.File.Sync(); err != nil {
+		if err := syncFile(open.File); err != nil {
 			d.Log.Warn("flush failed", "path", open.Path, "err", err)
 			d.respondError(rw, hdr, statusFromErr(err), sess)
 			return true

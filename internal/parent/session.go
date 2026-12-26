@@ -125,8 +125,11 @@ type Open struct {
 	// one request at a time. The dispatcher now takes this lock around every
 	// message that carries a FileID (see lockOpenForMessage), shared for
 	// READ/WRITE on an ordinary file — which pread/pwrite and touch nothing
-	// here — and exclusive for everything else.
+	// here — and exclusive for everything else. FLUSH holds it shared while the
+	// disk works, see lockOpenForFlush.
 	mu sync.RWMutex
+	// flushMu lets one FLUSH at a time run on the handle. It is taken before mu.
+	flushMu sync.Mutex
 }
 
 // namePath returns the path that NAMES this handle in the share's directory
