@@ -2055,6 +2055,14 @@ func (d *Dispatcher) handleSetInfo(rw io.ReadWriter, hdr smb2.Header, body []byt
 			d.respondError(rw, hdr, smb2.StatusInvalidParameter, sess)
 			return true
 		}
+		// A directory that cannot go is refused here, as MS-FSA §2.1.5.15.3
+		// asks, and not only at CLOSE, where few clients look for an error. CLOSE
+		// can still fail, because something can be created in it until then. A
+		// link to a directory can always go.
+		if req.Buffer[0] != 0 && open.IsDir && open.LinkPath == "" && hasEntries(open.Path) {
+			d.respondError(rw, hdr, smb2.StatusDirectoryNotEmpty, sess)
+			return true
+		}
 		open.DeleteOnClose = req.Buffer[0] != 0
 	case smb2.FileRenameInformation:
 		// Buffer: ReplaceIfExists(1) + Reserved(7) + RootDirectory(8) + FileNameLength(4) + FileName(N)

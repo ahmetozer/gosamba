@@ -207,6 +207,52 @@ func TestFixDelete_NewerObjectSurvives(t *testing.T) {
 	}
 }
 
+// TestFixDelete_FullDirectoryIsRefusedAtOnce: the client was told that the
+// directory is marked and only CLOSE failed, when nobody looks any more.
+func TestFixDelete_FullDirectoryIsRefusedAtOnce(t *testing.T) {
+	f := newIdxFixture(t)
+	c := f.connect(t)
+	sess, tree := c.auth(t, 1, "alice", "test123", 0)
+	child := filepath.Join(f.dir, "dir", "child")
+	if err := os.Mkdir(filepath.Dir(child), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(child, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("dir", filepath.Join(f.dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	mark := func(o *Open, on byte, want smb2.Status) {
+		t.Helper()
+		if st := c.setInfo(t, sess, o, smb2.FileDispositionInformation, []byte{on}); st != want {
+			t.Errorf("disposition %d = %#x, want %#x", on, uint32(st), uint32(want))
+		}
+	}
+
+	link := c.createWith(t, sess, tree, "link", smb2.CreateDispositionOpen, 0)
+	mark(link, 1, smb2.StatusSuccess)
+	c.closeOpen(t, sess, link)
+	if fileExists(t, filepath.Join(f.dir, "link")) {
+		t.Error("the link to the directory survived")
+	}
+
+	dir := c.createWith(t, sess, tree, "dir", smb2.CreateDispositionOpen, 0)
+	mark(dir, 1, smb2.StatusDirectoryNotEmpty)
+	mark(dir, 0, smb2.StatusSuccess)
+	if dir.DeleteOnClose {
+		t.Error("the refused directory is marked all the same")
+	}
+	if err := os.Remove(child); err != nil {
+		t.Fatal(err)
+	}
+	mark(dir, 1, smb2.StatusSuccess)
+	c.closeOpen(t, sess, dir)
+	if fileExists(t, filepath.Dir(child)) {
+		t.Error("the empty directory survived")
+	}
+}
+
 // TestFixRename_WithoutReplaceOnlyOneWins: the server looked whether the new name
 // was free and renamed afterwards, so of two clients that moved a file to one
 // name at the same time both succeeded and one file was lost.

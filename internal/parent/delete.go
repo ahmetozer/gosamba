@@ -106,6 +106,18 @@ func (o *Open) deleteOnClose() error {
 	return err
 }
 
+// hasEntries reports whether there is something in the directory. One that cannot
+// be read counts as empty: only the delete itself can tell.
+func hasEntries(dir string) bool {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	names, _ := f.Readdirnames(1)
+	return len(names) > 0
+}
+
 // deleteOnRelease is deleteOnClose for a handle that ends without a CLOSE, where
 // no client is left to hear about a failure.
 func (o *Open) deleteOnRelease() {
