@@ -37,19 +37,15 @@ var SupportedDialects = []Dialect{Dialect311, Dialect302, Dialect300, Dialect210
 // mismatch.
 var SupportedCiphers = []Cipher{CipherAES256GCM, CipherAES128GCM, CipherAES256CCM, CipherAES128CCM}
 
-// SupportedSigningAlgos, server preference order. CMAC first because GMAC nonce
-// construction (related-op bit, server-to-client bit per MS-SMB2 §3.1.4.1) has
-// quirks our impl hasn't fully validated against Windows/macOS yet.
-//
-// There is also a cryptographic reason to keep CMAC ahead of GMAC. The GMAC
-// nonce is fully determined by (MessageId, Flags & (SERVER_TO_REDIR|ASYNC)), so
-// an async command that emits an interim STATUS_PENDING and then a final
-// response — CHANGE_NOTIFY always does — signs two different messages under the
-// same key *and* the same GCM nonce. That is a forbidden-attack setup: the two
-// tags together disclose the GHASH subkey. The nonce derivation is what the
-// spec mandates (Windows and Samba build it identically), so it cannot be fixed
-// unilaterally without breaking signature verification on every real client;
-// choosing CMAC, which is nonce-free, avoids the situation instead.
+// SupportedSigningAlgos, server preference order. CMAC comes first for a
+// cryptographic reason. MS-SMB2 §3.1.4.1 derives the GMAC nonce from the
+// MessageId, the sender's role and whether the message is a CANCEL, and from
+// nothing else. So an async command that emits an interim STATUS_PENDING and
+// then a final response, as CHANGE_NOTIFY always does, signs two different
+// messages under the same key and the same GCM nonce, and the two tags together
+// disclose the GHASH subkey. Both ends have to build the nonce the same way, so
+// this cannot be fixed here; choosing CMAC, which has no nonce, avoids it. GMAC
+// is for clients that offer nothing else.
 var SupportedSigningAlgos = []SigningAlgo{SigningAESCMAC, SigningAESGMAC}
 
 // Select chooses dialect/cipher/signing for this connection.

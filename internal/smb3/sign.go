@@ -70,14 +70,16 @@ func hmacSHA256Sign(key, msg []byte) [16]byte {
 	return out
 }
 
-// gmacSign computes AES-128-GMAC per MS-SMB2 §3.1.4.1 / Samba
-// libcli/smb/smb2_signing.c. The 12-byte nonce is:
+// gmacSign computes AES-128-GMAC with the 12-byte nonce of MS-SMB2 §3.1.4.1:
 //
 //	nonce[0:8]  = MessageId (little-endian)
-//	nonce[8:12] = low 4 bytes of (header.Flags & FLAG_REDIRECT). On server
-//	              responses bit 0 is set, making byte 8 = 0x01. On requests
-//	              all four bytes are zero. CANCEL requests additionally OR in
-//	              FLAG_ASYNC (0x02), which we don't generate.
+//	nonce[8:12] = bit 0: the sender is the server
+//	              bit 1: the message is an SMB2 CANCEL request
+//	              all other bits zero (little-endian)
+//
+// Bit 1 has the value of FLAG_ASYNC_COMMAND, but does not follow it: an async
+// response has the nonce of any other response, and a CANCEL has the bit whether
+// or not it names its request by AsyncId.
 func gmacSign(key, msg []byte) [16]byte {
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -90,11 +92,13 @@ func gmacSign(key, msg []byte) [16]byte {
 	var nonce [12]byte
 	msgID := binary.LittleEndian.Uint64(msg[24:32])
 	binary.LittleEndian.PutUint64(nonce[0:8], msgID)
-	flags := binary.LittleEndian.Uint32(msg[16:20])
 	const flagServerToRedir = 0x00000001
-	const flagAsyncCommand = 0x00000002
-	highBits := flags & (flagServerToRedir | flagAsyncCommand)
-	binary.LittleEndian.PutUint32(nonce[8:12], highBits)
+	const commandCancel = 0x000C
+	role := binary.LittleEndian.Uint32(msg[16:20]) & flagServerToRedir
+	if role == 0 && binary.LittleEndian.Uint16(msg[12:14]) == commandCancel {
+		role = 0x00000002
+	}
+	binary.LittleEndian.PutUint32(nonce[8:12], role)
 	tag := aead.Seal(nil, nonce[:], nil, msg)
 	var out [16]byte
 	copy(out[:], tag)
