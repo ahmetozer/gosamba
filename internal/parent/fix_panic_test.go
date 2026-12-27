@@ -3,6 +3,7 @@ package parent
 import (
 	"context"
 	"io"
+	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -19,12 +20,26 @@ import (
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
+// quietly keeps what the server logs without a logger of its own, such as the
+// panics of these tests, out of the output until the test ends.
+func quietly(t *testing.T) {
+	t.Helper()
+	old, out, flags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(quiet)
+	t.Cleanup(func() {
+		slog.SetDefault(old)
+		log.SetOutput(out) // SetDefault changes these two and does not put them back
+		log.SetFlags(flags)
+	})
+}
+
 // brokenInfo stands for a bug: whoever asks which file it describes panics.
 type brokenInfo struct{ os.FileInfo }
 
 func (brokenInfo) Sys() any { panic("a bug") }
 
 func TestPanic_EndsOneConnection(t *testing.T) {
+	quietly(t)
 	dir := t.TempDir()
 	for _, name := range []string{"file", "FILE"} {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o644); err != nil {
@@ -117,6 +132,7 @@ func TestPanic_HalfOpenHandle(t *testing.T) {
 }
 
 func TestPanic_OtherHandlesAreReleased(t *testing.T) {
+	quietly(t)
 	broken := func() *Open {
 		o := newTempOpen(t, "broken")
 		o.DeleteOnClose, o.nameInfo = true, brokenInfo{}
@@ -202,6 +218,7 @@ func TestPanic_WaitingRequests(t *testing.T) {
 }
 
 func TestPanic_UsageScan(t *testing.T) {
+	quietly(t)
 	real := scanDisk
 	defer func() { scanDisk = real }()
 	scanDisk = func(string, func(string, os.FileInfo)) error { panic("a bug") }
