@@ -47,7 +47,8 @@ func (s *streamCase) open(t *testing.T, disposition uint32) *Open {
 func (s *streamCase) write(t *testing.T, o *Open, offset uint64, data []byte) smb2.Status {
 	t.Helper()
 	var out bytes.Buffer
-	s.c.hs.disp.handleWrite(&out, smb2.Header{Command: smb2.CommandWrite, SessionID: s.sess.ID},
+	d := *s.c.hs.disp // every request has its own, as in a connection
+	d.handleWrite(&out, smb2.Header{Command: smb2.CommandWrite, SessionID: s.sess.ID},
 		buildWriteBody(o.FileID, offset, data), s.sess)
 	return frameStatus(t, &out)
 }
@@ -81,9 +82,12 @@ func TestFixStreams_ReaderDoesNotUndoAWrite(t *testing.T) {
 
 func TestFixStreams_TwoWritersKeepEachOthersBytes(t *testing.T) {
 	s := newStreamCase(t)
+	var opens []*Open
+	for range 32 {
+		opens = append(opens, s.open(t, smb2.CreateDispositionOpenIf))
+	}
 	var wg sync.WaitGroup
-	for i := range 32 {
-		o := s.open(t, smb2.CreateDispositionOpenIf)
+	for i, o := range opens {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
