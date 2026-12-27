@@ -368,18 +368,6 @@ func TestSystemUsers_Notify(t *testing.T) {
 	}
 }
 
-// notifyNames returns the names in a list of FILE_NOTIFY_INFORMATION.
-func notifyNames(b []byte) (names []string) {
-	for {
-		next, n := binary.LittleEndian.Uint32(b), binary.LittleEndian.Uint32(b[8:])
-		names = append(names, decodeUTF16LE(b[12:12+n]))
-		if next == 0 {
-			return names
-		}
-		b = b[next:]
-	}
-}
-
 // What a client marked for deletion goes with the rights of the user who had the
 // handle, whoever ends it.
 func TestSystemUsers_DeleteWhenTheHandleEnds(t *testing.T) {

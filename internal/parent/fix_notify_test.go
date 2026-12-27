@@ -261,3 +261,15 @@ func TestFix_NotifyWatchesOnlyWhatIsAsked(t *testing.T) {
 		waitFor(t, "the watch to end", func() bool { return notifyRegCount(d) == 0 && watches() == before })
 	}
 }
+
+// notifyNames returns the names in a list of FILE_NOTIFY_INFORMATION.
+func notifyNames(b []byte) (names []string) {
+	for {
+		next, n := binary.LittleEndian.Uint32(b), binary.LittleEndian.Uint32(b[8:])
+		names = append(names, decodeUTF16LE(b[12:12+n]))
+		if next == 0 {
+			return names
+		}
+		b = b[next:]
+	}
+}
