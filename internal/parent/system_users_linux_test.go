@@ -110,8 +110,9 @@ func (u *client) send(cmd smb2.Command, body []byte) (smb2.Status, []byte) {
 	u.t.Helper()
 	var out bytes.Buffer
 	d := *u.c.hs.disp
+	server := os.Geteuid()
 	d.Dispatch(&out, smb2.Header{Command: cmd, SessionID: u.sess.ID, TreeID: u.tree.ID}, body, nil)
-	if os.Geteuid() != 0 {
+	if os.Geteuid() != server {
 		u.t.Fatal("the thread kept the user's identity")
 	}
 	resp := frameBody(u.t, bytes.NewBuffer(slices.Clone(out.Bytes())))

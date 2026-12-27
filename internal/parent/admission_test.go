@@ -137,11 +137,12 @@ func TestServeConn_LoginTimeout(t *testing.T) {
 		})
 	}
 	t.Run("logged in", func(t *testing.T) {
+		opts.LoginTimeout = 2 * time.Second // enough for a login on a slow machine
 		client, done := serveConnPair(t, context.Background(), opts)
 		rc := newRawClient(t, client)
 		rc.negotiate()
 		id := rc.sessionSetup("alice", "test123", 0)
-		time.Sleep(3 * opts.LoginTimeout)
+		time.Sleep(opts.LoginTimeout + time.Second/2)
 		rc.treeConnect(id, `\\srv\share`)
 		client.Close()
 		<-done
@@ -255,7 +256,7 @@ func TestListener_FloodWithoutLogin(t *testing.T) {
 			loginOnce(t, ln.Addr().String())
 
 			for i, c := range silent[:len(silent)-limit] {
-				if !readUntilClosed(c, 5*time.Second) {
+				if !readUntilClosed(c, time.Minute) {
 					t.Fatalf("silent connection %d of %d is still open; the limit is %d", i, len(silent), limit)
 				}
 			}

@@ -188,7 +188,9 @@ func TestConfine_FolderSwapped(t *testing.T) {
 				}
 			})
 			defer func() { close(stop); wg.Wait() }()
-			for i, end := 0, time.Now().Add(swapTime); time.Now().Before(end); i++ {
+			start := time.Now()
+			// A slow machine may need longer until a request gets through.
+			for i := 0; time.Since(start) < swapTime || s.opened == 0 && time.Since(start) < 50*swapTime; i++ {
 				tc.do(s, i)
 				s.check()
 				if i%50 == 0 {

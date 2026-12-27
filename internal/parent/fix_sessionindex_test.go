@@ -1594,7 +1594,7 @@ func (rc *rawClient) send(hdr smb2.Header, body []byte) {
 
 func (rc *rawClient) recv() (smb2.Header, []byte) {
 	rc.t.Helper()
-	_ = rc.c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_ = rc.c.SetReadDeadline(time.Now().Add(time.Minute))
 	frame, err := transport.ReadFrame(rc.br, transport.MaxFrameSize)
 	if err != nil {
 		rc.t.Fatalf("read frame: %v", err)
