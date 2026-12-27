@@ -33,7 +33,23 @@ func TestMain(m *testing.M) {
 		runTestWorker(dir)
 		return // unreachable: runTestWorker calls os.Exit
 	}
+	resolveTempDir()
 	os.Exit(m.Run())
+}
+
+// resolveTempDir makes t.TempDir return paths without symlinks. On a Mac the folder
+// for temporary files lies below /var, which is one. A client's handles never have
+// such a path, because AddTree resolves that of the share, but tests build handles
+// by hand and compare paths. linkedFixture is a share below a symlink.
+func resolveTempDir() {
+	dir, err := filepath.EvalSymlinks(os.TempDir())
+	if err == nil {
+		err = os.Setenv("TMPDIR", dir)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "resolving the folder for temporary files:", err)
+		os.Exit(1)
+	}
 }
 
 // threadCred is a per-OS-thread snapshot of the effective credentials, captured
