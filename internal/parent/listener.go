@@ -83,6 +83,11 @@ func (s *Listener) Serve(ctx context.Context, ln net.Listener) error {
 		_ = ln.Close()
 	}()
 
+	places := &admission{maxPending: pendingLoginLimit()}
+	if s.ReExec {
+		places = &admission{maxPending: maxPendingWorkers, maxTotal: maxConcurrentWorkers}
+	}
+
 	var wg sync.WaitGroup
 	var retryDelay time.Duration
 	for {
@@ -118,6 +123,19 @@ func (s *Listener) Serve(ctx context.Context, ln net.Listener) error {
 		}
 		// A successful accept means the transient condition cleared.
 		retryDelay = 0
+		// Connections without a login make room for new ones; see admission.
+		place, victim := places.admit(conn.RemoteAddr())
+		if victim == place {
+			s.Log.Warn("too many connections; refusing connection",
+				"limit", places.maxTotal, "remote", conn.RemoteAddr().String())
+			_ = conn.Close()
+			continue
+		}
+		if victim != nil {
+			s.Log.Warn("too many connections without a login; closing one of them",
+				"network", victim.network)
+			victim.evict()
+		}
 		// SMB is roundtrip-bound; explicitly disable Nagle. Go enables this
 		// by default but proxies/tunnels can re-enable it.
 		if tc, ok := conn.(*net.TCPConn); ok {
@@ -127,7 +145,8 @@ func (s *Listener) Serve(ctx context.Context, ln net.Listener) error {
 		if s.ReExec {
 			// Hand the connection off to a worker process that owns it entirely
 			// and drops privileges after auth. The parent does NOT serve it.
-			if err := reExecWorker(conn, s.Log); err != nil {
+			if err := reExecWorker(conn, s.Log, place); err != nil {
+				place.release()
 				if errors.Is(err, errWorkerLimit) {
 					// Load shedding, not a failure: an unauthenticated peer must
 					// not be able to fork the host to death by opening sockets.
@@ -140,10 +159,12 @@ func (s *Listener) Serve(ctx context.Context, ln net.Listener) error {
 			_ = conn.Close() // parent always closes its copy of the fd
 			continue
 		}
+		place.evict = func() { _ = conn.Close() }
 		wg.Add(1)
 		go func(c net.Conn) {
 			defer wg.Done()
-			s.Handler(ctx, c, s.Log, s.MaxFrame)
+			defer place.release()
+			s.Handler(context.WithValue(ctx, admittedKey{}, place), c, s.Log, s.MaxFrame)
 		}(conn)
 	}
 }

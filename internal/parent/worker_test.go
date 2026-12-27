@@ -1,6 +1,7 @@
 package parent
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/ahmetozer/gosamba/internal/config"
@@ -63,7 +64,7 @@ func TestShouldUsePrivdropWorker(t *testing.T) {
 	}{
 		{name: "explicit always on", explicit: true, euid: 1000, users: nil, want: true},
 		{name: "explicit on as root", explicit: true, euid: 0, users: nil, want: true},
-		{name: "auto: root + nonroot user", euid: 0, users: []config.UserConfig{nobody}, want: true},
+		{name: "auto: root + nonroot user", euid: 0, users: []config.UserConfig{nobody}, want: runtime.GOOS != "linux"},
 		{name: "auto: root + only root users", euid: 0, users: []config.UserConfig{rootUser}, want: false},
 		{name: "auto: non-root never auto", euid: 1000, users: []config.UserConfig{nobody}, want: false},
 		{name: "auto: no users", euid: 0, users: nil, want: false},

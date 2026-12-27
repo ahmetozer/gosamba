@@ -25,16 +25,17 @@ func TestStream_AFPInfoSynthesizedWhenEmpty(t *testing.T) {
 	d, sess, tree := newTestDispatcher(t, shareDir)
 	rw := discardRW{}
 
-	d.handleCreateNamedStream(rw, smb2.Header{Command: smb2.CommandCreate}, sess, tree, smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}, "doc.txt", "AFP_AfpInfo")
+	d.handleCreateNamedStream(rw, smb2.Header{Command: smb2.CommandCreate}, sess, tree, smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}, "doc.txt", "AFP_AfpInfo")
 	open := sess.GetOpen(d.LastCreatedFileID)
 	if open == nil {
 		t.Fatal("AFP_AfpInfo open not registered")
 	}
-	if len(open.streamBuf) != 60 {
-		t.Fatalf("AFP_AfpInfo streamBuf len = %d, want 60", len(open.streamBuf))
+	blob := readAll(t, d, sess, open.FileID, 100)
+	if len(blob) != 60 {
+		t.Fatalf("AFP_AfpInfo len = %d, want 60", len(blob))
 	}
-	if string(open.streamBuf[:3]) != "AFP" {
-		t.Fatalf("AFP_AfpInfo magic = %q, want \"AFP\"", open.streamBuf[:3])
+	if string(blob[:3]) != "AFP" {
+		t.Fatalf("AFP_AfpInfo magic = %q, want \"AFP\"", blob[:3])
 	}
 
 	// Close after a read-only open: must NOT create the xattr on disk.
@@ -62,7 +63,7 @@ func TestStream_AFPInfoPersistsWhenWritten(t *testing.T) {
 	d, sess, tree := newTestDispatcher(t, shareDir)
 	rw := discardRW{}
 
-	d.handleCreateNamedStream(rw, smb2.Header{Command: smb2.CommandCreate}, sess, tree, smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}, "doc.txt", "AFP_AfpInfo")
+	d.handleCreateNamedStream(rw, smb2.Header{Command: smb2.CommandCreate}, sess, tree, smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}, "doc.txt", "AFP_AfpInfo")
 	open := sess.GetOpen(d.LastCreatedFileID)
 
 	// Client writes a full 60-byte AFPInfo with real FinderInfo bytes.

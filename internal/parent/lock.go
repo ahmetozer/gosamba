@@ -255,7 +255,7 @@ func (d *Dispatcher) restoreLocks(open *Open, snap []lockRange) {
 	for _, r := range snap {
 		if err := d.locks.applyLock(open, r.start, r.length, r.kind()); err != nil {
 			d.Log.Warn("lock: rollback could not restore a pre-existing lock",
-				"path", open.Path, "offset", r.start, "length", r.length, "err", err)
+				"path", open.path(), "offset", r.start, "length", r.length, "err", err)
 		}
 	}
 }
@@ -289,7 +289,7 @@ func (d *Dispatcher) startLockWait(rw io.ReadWriter, hdr smb2.Header, sess *Sess
 	// Register in the same table CHANGE_NOTIFY uses, so SMB2_CANCEL, CLOSE,
 	// TREE_DISCONNECT, LOGOFF and connection teardown all complete this
 	// request instead of leaving the client waiting on a handle that is gone.
-	reg := &notifyReg{open: open, cancel: make(chan struct{}), status: smb2.StatusCancelled}
+	reg := &notifyReg{open: open, asyncID: asyncID, cancel: make(chan struct{}), status: smb2.StatusCancelled}
 	d.registerNotify(hdr.MessageID, reg)
 	d.sendAsync(rw, hdr, sess, asyncID, smb2.StatusPending, interimLockBody)
 	go d.awaitLock(rw, hdr, sess, open, ops, asyncID, reg)
@@ -301,6 +301,7 @@ func (d *Dispatcher) startLockWait(rw io.ReadWriter, hdr smb2.Header, sess *Sess
 // the connection's read loop has already returned and keeps serving other
 // requests while this one waits.
 func (d *Dispatcher) awaitLock(rw io.ReadWriter, hdr smb2.Header, sess *Session, open *Open, ops []lockOp, asyncID uint64, reg *notifyReg) {
+	defer contain(d.Log, "a lock wait", d.drop)
 	defer pendingLockWaits.Add(-1)
 	defer d.unregisterNotify(hdr.MessageID)
 
@@ -322,10 +323,27 @@ func (d *Dispatcher) awaitLock(rw io.ReadWriter, hdr smb2.Header, sess *Session,
 		// it, or a release would wait out this request's whole timeout.
 		// handleLock's own call is left alone — it already runs under this
 		// lock, held exclusively for the length of the message.
-		open.mu.RLock()
-		idx, err := d.applyLockOps(open, ops)
-		open.mu.RUnlock()
+		//
+		// A cancelled request must not take the lock any more. Its handle may
+		// be a durable one that lives on without this connection, and the
+		// client would never learn that it holds the range. Whoever detaches a
+		// handle holds this lock and has cancelled its requests by the time it
+		// lets go, so none can slip through.
+		idx, cancelled, err := func() (int, bool, error) {
+			open.mu.RLock()
+			defer open.mu.RUnlock()
+			select {
+			case <-reg.cancel:
+				return 0, true, nil
+			default:
+			}
+			idx, err := d.applyLockOps(open, ops)
+			return idx, false, err
+		}()
 		switch {
+		case cancelled:
+			d.sendAsync(rw, hdr, sess, asyncID, smb2.StatusCancelled, interimLockBody)
+			return
 		case err == nil:
 			d.sendAsync(rw, hdr, sess, asyncID, smb2.StatusSuccess, smb2.EncodeLockResponse())
 			return
@@ -345,7 +363,7 @@ func (d *Dispatcher) awaitLock(rw io.ReadWriter, hdr smb2.Header, sess *Session,
 			d.sendAsync(rw, hdr, sess, asyncID, smb2.StatusCancelled, interimLockBody)
 			return
 		case <-timeout.C:
-			d.Log.Debug("lock: blocking request timed out", "path", open.Path)
+			d.Log.Debug("lock: blocking request timed out", "path", open.path())
 			d.sendAsync(rw, hdr, sess, asyncID, smb2.StatusLockNotGranted, interimLockBody)
 			return
 		}

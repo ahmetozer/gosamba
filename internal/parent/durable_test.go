@@ -67,12 +67,11 @@ func TestDurableTable_Expire(t *testing.T) {
 	var cg, a, b [16]byte
 	a[0] = 1
 	b[0] = 2
-	tbl.Register(cg, a, &Open{}, 5*time.Millisecond, "share", "alice")
+	tbl.Register(cg, a, &Open{}, time.Minute, "share", "alice")
 	tbl.Register(cg, b, &Open{}, time.Hour, "share", "alice")
 	tbl.Detach(cg, a)
 	tbl.Detach(cg, b)
-	time.Sleep(15 * time.Millisecond)
-	if n := tbl.Expire(time.Now()); n != 1 {
+	if n := tbl.Expire(time.Now().Add(2 * time.Minute)); n != 1 {
 		t.Fatalf("Expire evicted %d, want 1", n)
 	}
 	if got := tbl.len(); got != 1 {
@@ -408,12 +407,12 @@ func TestDurableTable_ExpireClosesFd(t *testing.T) {
 	}
 	open := &Open{File: f}
 
-	// Register with a 1 ms timeout so we can advance past it without sleeping.
-	tbl.Register(cg, crg, open, time.Millisecond, "share", "alice")
+	// A timeout long enough that only the call below can end the entry.
+	tbl.Register(cg, crg, open, time.Minute, "share", "alice")
 	tbl.Detach(cg, crg) // connection dropped: start the reclaim countdown
 
 	// Advance time by calling Expire with a future timestamp — no real sleep.
-	evicted := tbl.Expire(time.Now().Add(time.Second))
+	evicted := tbl.Expire(time.Now().Add(2 * time.Minute))
 	if evicted != 1 {
 		t.Fatalf("Expire evicted %d entries, want 1", evicted)
 	}
@@ -582,5 +581,48 @@ func TestHandleCreate_DurableReconnectWrongShareFails(t *testing.T) {
 	}
 	if resp3.FileID != firstFileID {
 		t.Fatalf("reclaimed FileID mismatch: got %x, want %x", resp3.FileID, firstFileID)
+	}
+}
+
+// TestDurable_GrantedTimeout: a client that asked for more than durable_timeout
+// got less without need, and macOS does not accept that for Time Machine.
+func TestDurable_GrantedTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		configured, ask, grant time.Duration
+	}{
+		{"nothing asked", time.Minute, 0, time.Minute},
+		{"less than configured", time.Minute, 20 * time.Second, 20 * time.Second},
+		{"more than configured", time.Minute, 3 * time.Minute, 3 * time.Minute},
+		{"up to the maximum", time.Minute, 5 * time.Minute, 5 * time.Minute},
+		{"more than the maximum", time.Minute, time.Hour, 5 * time.Minute},
+		{"configured above the maximum", 10 * time.Minute, 8 * time.Minute, 8 * time.Minute},
+		{"more than that", 10 * time.Minute, time.Hour, 10 * time.Minute},
+		{"nothing asked, configured above", 10 * time.Minute, 0, 10 * time.Minute},
+		{"switched off", 0, time.Minute, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newIdxFixture(t)
+			c := f.connect(t)
+			c.hs.conn.DurableTimeout = tc.configured
+			sess, tree := c.auth(t, 1, "alice", "test123", 0)
+
+			var buf bytes.Buffer
+			c.hs.disp.handleCreate(&buf, smb2.Header{Command: smb2.CommandCreate, TreeID: tree.ID},
+				buildCreateBody("f", smb2.CreateDispositionCreate, 0, smb2.AccessGenericAll,
+					smb2.EncodeCreateContexts([]smb2.CreateContext{buildDH2Q(tc.ask)})), sess)
+			_, resp, ctxs := readCreateResponse(t, &buf)
+			var told time.Duration
+			smb2.IterateCreateContexts(ctxs, func(c smb2.CreateContext) bool {
+				if eqTag(c.Name, tagDH2Q) {
+					told = time.Duration(binary.LittleEndian.Uint32(c.Data)) * time.Millisecond
+				}
+				return true
+			})
+			o := sess.GetOpen(resp.FileID)
+			if told != tc.grant || o.DurableTimeout != tc.grant {
+				t.Errorf("told the client %v and keeps the handle for %v, want %v", told, o.DurableTimeout, tc.grant)
+			}
+		})
 	}
 }

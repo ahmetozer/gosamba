@@ -61,11 +61,15 @@ func Resolve(root, smbPath string) (string, error) {
 // window on the leaf while still catching any escaping symlink in the parent
 // chain.
 //
-// An in-share symlink whose resolved target remains within root is allowed and
-// the lexical (un-resolved) path is returned so callers continue to see the
-// expected share-relative location. A caller that needs to OPEN such a path
+// Symlinks in the folders on the way are allowed while the path stays within
+// root, and the returned path has the real folders in their place: a folder has
+// one path then, whichever way a client took to it. A symlink as the last name is
+// returned as it is, under root. A caller that needs to OPEN such a path
 // must follow it with ResolveLink: the lexical path is the link itself, and an
 // O_NOFOLLOW open of a link fails with ELOOP.
+//
+// This is a check only. By the time the caller does something with the path, it can
+// lead elsewhere, so use it with OpenEntry or OpenFile, or let Lookup do it all.
 //
 // Returns ErrTraversal when the path escapes the share root, and
 // ErrDanglingLink when the leaf is a symlink inside the share whose target does
@@ -76,6 +80,19 @@ func ResolveSecure(root, smbPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+
+	// Links are rare. Where there is none below root, the path cannot leave it,
+	// and checkLinks, which looks at every folder from / on twice, would only
+	// confirm that.
+	if noLinkBelow(filepath.Clean(root), lexical) {
+		return lexical, nil
+	}
+	return checkLinks(root, lexical)
+}
+
+// checkLinks does steps 2 to 5 of ResolveSecure.
+func checkLinks(root, lexical string) (string, error) {
+	root = filepath.Clean(root)
 
 	// Step 2: canonicalize the root itself so we have a stable prefix to
 	// compare against.
@@ -89,8 +106,10 @@ func ResolveSecure(root, smbPath string) (string, error) {
 	// Step 3: find the deepest ancestor that exists on disk.
 	// We walk from lexical toward root looking for the deepest existing path.
 	checkPath := lexical
+	var info os.FileInfo
 	for {
-		_, statErr := os.Lstat(checkPath)
+		var statErr error
+		info, statErr = os.Lstat(checkPath)
 		if statErr == nil {
 			// This path exists; evaluate symlinks to get real path.
 			break
@@ -138,7 +157,42 @@ func ResolveSecure(root, smbPath string) (string, error) {
 		return "", ErrTraversal
 	}
 
-	return lexical, nil
+	// What follows is not a link, or does not exist, so its name stays.
+	rest := lexical[len(checkPath):]
+	if info.Mode()&os.ModeSymlink != 0 && rest == "" && len(checkPath) > len(root) {
+		// The link itself is what the caller names, so it has to be in the
+		// share too, not only what it leads to. With something new below it, it
+		// is a folder on the way like any other.
+		dir, name := filepath.Split(checkPath)
+		if real, err = filepath.EvalSymlinks(dir); err != nil || !contained(canonRoot, real) {
+			return "", ErrTraversal
+		}
+		rest = string(filepath.Separator) + name + rest
+	}
+	return root + strings.TrimPrefix(real, canonRoot) + rest, nil
+}
+
+// noLinkBelow reports whether nothing on the way from root to lexical is a
+// symlink, as far as the path exists. Then the real path of what exists is the
+// real path of root plus the same names, wherever root itself leads. Both paths
+// must be cleaned, and lexical must lie under root. Any doubt is false: a link,
+// a folder that cannot be searched, a file in the middle of the path.
+func noLinkBelow(root, lexical string) bool {
+	for end := len(root); end < len(lexical); {
+		if next := strings.IndexByte(lexical[end+1:], filepath.Separator); next >= 0 {
+			end += 1 + next
+		} else {
+			end = len(lexical)
+		}
+		info, err := os.Lstat(lexical[:end])
+		if err != nil {
+			return os.IsNotExist(err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // contained reports whether p is canonRoot itself or lies beneath it. Both must
@@ -157,10 +211,10 @@ func contained(canonRoot, p string) bool {
 // O_NOFOLLOW fails with ELOOP, which is why an in-share symlink was unopenable
 // over SMB even though the share is perfectly willing to serve its target.
 //
-// Callers use this to obtain the path they should actually open. Containment is
-// re-proven here rather than assumed: ResolveSecure ran against the state of
-// the filesystem at the time, and re-resolving now is what keeps a link that
-// has since been repointed outside the share from being opened.
+// Callers use this, through FollowLink, to obtain the path they should actually
+// open. Containment is re-proven here rather than assumed: ResolveSecure ran
+// against the state of the filesystem at the time, and re-resolving now is what
+// keeps a link that has since been repointed outside the share from being opened.
 //
 // Returns ErrDanglingLink when the target does not exist and ErrTraversal when
 // it exists but lies outside root.

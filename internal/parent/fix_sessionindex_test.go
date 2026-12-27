@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 	"github.com/ahmetozer/gosamba/internal/config"
 	"github.com/ahmetozer/gosamba/internal/ntlm"
 	"github.com/ahmetozer/gosamba/internal/smb2"
+	"github.com/ahmetozer/gosamba/internal/smb3"
 	"github.com/ahmetozer/gosamba/internal/transport"
 )
 
@@ -337,6 +339,22 @@ func (l *idxLoaded) assertFullyReleased(t *testing.T) {
 	}
 }
 
+// releaseDetached checks that the durable handle outlived the session, waiting
+// for its client to reclaim it, and then releases it like a client that
+// reclaims and closes it would, so assertFullyReleased can check the rest.
+func (l *idxLoaded) releaseDetached(t *testing.T) {
+	t.Helper()
+	if l.durable.File == nil || !shareModeHeld(l.durable) {
+		t.Fatal("the durable handle was released with the superseded session")
+	}
+	o, ok := l.conn.f.dur.reclaimForReconnect(l.durable.DurableClientGuid,
+		l.durable.DurableCreateGuid, "share", l.sess.User.Name)
+	if !ok || o != l.durable {
+		t.Fatal("the durable handle cannot be reclaimed")
+	}
+	l.conn.hs.disp.releaseOpens([]*Open{o})
+}
+
 // assertNothingReleased is the negative of the above, for the refusal paths.
 func (l *idxLoaded) assertNothingReleased(t *testing.T, what string) {
 	t.Helper()
@@ -395,6 +413,7 @@ func TestFixSessionIndex_SupersededAcrossConnectionsReleasesEverything(t *testin
 		t.Fatal("the reconnect reused the previous SessionId")
 	}
 
+	loaded.releaseDetached(t)
 	loaded.assertFullyReleased(t)
 
 	// And the new session is properly installed.
@@ -461,6 +480,7 @@ func TestFixSessionIndex_PreviousSessionClosedBeforeTheResponse(t *testing.T) {
 	if len(out.snapshot()) == 0 {
 		t.Fatal("no SESSION_SETUP response was written once the teardown completed")
 	}
+	loaded.releaseDetached(t)
 	loaded.assertFullyReleased(t)
 }
 
@@ -718,6 +738,7 @@ func TestFixSessionIndex_SupersedeRacesInFlightRequests(t *testing.T) {
 	stop.Store(true)
 	wg.Wait()
 
+	loaded.releaseDetached(t)
 	loaded.assertFullyReleased(t)
 }
 
@@ -1146,6 +1167,179 @@ func TestFixSessionIndex_ConcurrentSupersedesCloseOnce(t *testing.T) {
 	loaded.assertFullyReleased(t)
 }
 
+// --- durable handles outlive the superseded session --------------------------
+
+// TestFixSessionIndex_DurableHandleSurvivesSupersede covers a client that comes
+// back before the server has noticed that its old connection is dead. It names
+// the old session and then reclaims its durable handles, so closing the session
+// must not take those with it.
+func TestFixSessionIndex_DurableHandleSurvivesSupersede(t *testing.T) {
+	f := newIdxFixture(t)
+	connA := f.connect(t)
+	sessA, treeA := connA.auth(t, 1, "alice", "test123", 0)
+	durable := durableLockedOpen(t, connA, sessA, treeA, "band")
+	plain := connA.create(t, sessA, treeA, "plain", smb2.AccessGenericRead, 0, nil)
+	key := lockKeyOf(t, durable)
+
+	// A request that waits for a range somebody else holds.
+	other, err := os.OpenFile(durable.Path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	otherOpen := &Open{Path: durable.Path, File: other}
+	if err := sharedLockManager.applyLock(otherOpen, 200, 10, lockExclusive); err != nil {
+		t.Fatal(err)
+	}
+	body := encodeLockBody(durable.FileID, []lockElemSpec{{offset: 200, length: 10, flags: smb2.LockFlagExclusiveLock}})
+	connA.hs.disp.handleLock(&syncWriter{}, smb2.Header{Command: smb2.CommandLock, MessageID: 9}, body, sessA)
+	if notifyRegCount(connA.hs.disp) != 1 {
+		t.Fatal("the LOCK request is not waiting")
+	}
+
+	connB := f.connect(t)
+	sessB, treeB := connB.auth(t, 1, "alice", "test123", sessA.ID)
+	if plain.File != nil || shareModeHeld(plain) {
+		t.Error("the ordinary handle was not released")
+	}
+	if got := connB.reclaim(t, sessB, treeB, "band", durable.FileID); got != smb2.StatusSuccess {
+		t.Fatalf("reconnect = 0x%08X, want SUCCESS", uint32(got))
+	}
+
+	// The waiting request belonged to the old connection: it ends there and
+	// must not add a lock to the handle later.
+	waitFor(t, "the waiting LOCK to end", func() bool { return notifyRegCount(connA.hs.disp) == 0 })
+	sharedLockManager.releaseAll(otherOpen)
+	if n := lockRangesOwnedBy(key, durable); n != 1 {
+		t.Errorf("the reclaimed handle holds %d locks, want its original one", n)
+	}
+
+	// The old connection can no longer reach the handle, and its end must not
+	// take the handle away from the new one.
+	releaseConnOpens(connA.hs.h.Sessions, f.dur)
+	if sessA.GetOpen(durable.FileID) != nil || !shareModeHeld(durable) || fdClosed(durable) {
+		t.Error("the old connection still controls the reclaimed handle")
+	}
+	connB.hs.disp.handleLogoff(&bytes.Buffer{}, smb2.Header{Command: smb2.CommandLogoff}, sessB)
+	if durable.File != nil || shareModeHeld(durable) || f.dur.len() != 0 {
+		t.Error("logoff did not release the reclaimed handle")
+	}
+}
+
+// TestFixSessionIndex_ReconnectWhileTheOldConnectionEnds covers the moment in
+// between: the server has noticed the lost connection, but a request on it is
+// still running, so its handles are not detached yet. The new session has to
+// wait for that, or its reclaim comes too early and the handle is lost.
+func TestFixSessionIndex_ReconnectWhileTheOldConnectionEnds(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "band"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts := ConnOptions{
+		MaxIOSize:      1 << 20,
+		Users:          fixSessionUsers(),
+		Shares:         []config.ShareConfig{{Name: "share", Path: dir}},
+		Sessions:       NewSessionIndex(),
+		Durable:        NewDurableTable(),
+		DurableTimeout: time.Minute,
+	}
+	createWith := func(rc *rawClient, sessID uint64, treeID uint32, ctx smb2.CreateContext) (smb2.Status, [16]byte) {
+		rc.send(smb2.Header{Command: smb2.CommandCreate, MessageID: 4, SessionID: sessID, TreeID: treeID},
+			buildCreateBodyShare("band", smb2.CreateDispositionOpen, 0, smb2.AccessGenericRead, 0,
+				smb2.EncodeCreateContexts([]smb2.CreateContext{ctx})))
+		hdr, body := rc.recv()
+		if smb2.Status(hdr.Status) != smb2.StatusSuccess {
+			return smb2.Status(hdr.Status), [16]byte{}
+		}
+		return smb2.StatusSuccess, [16]byte(body[64:80])
+	}
+
+	clientA, doneA := serveConnPair(t, context.Background(), opts)
+	rcA := newRawClient(t, clientA)
+	rcA.negotiate()
+	sessA := rcA.sessionSetup("alice", "test123", 0)
+	var dh2q [32]byte
+	dh2q[16] = 0x9E // the CreateGuid buildDH2C names
+	status, fileID := createWith(rcA, sessA, rcA.treeConnect(sessA, `\\srv\share`),
+		smb2.CreateContext{Name: tagDH2Q, Data: dh2q[:]})
+	if status != smb2.StatusSuccess {
+		t.Fatalf("create status 0x%08X", uint32(status))
+	}
+
+	// A READ hangs, as on a slow disk, and the connection drops.
+	open := opts.Sessions.get(sessA).GetOpen(fileID)
+	open.mu.Lock()
+	rcA.send(smb2.Header{Command: smb2.CommandRead, MessageID: 5, SessionID: sessA}, buildReadBody(fileID, 0, 4))
+	clientA.Close()
+	time.Sleep(100 * time.Millisecond) // let the server notice
+	time.AfterFunc(200*time.Millisecond, open.mu.Unlock)
+
+	clientB, doneB := serveConnPair(t, context.Background(), opts)
+	rcB := newRawClient(t, clientB)
+	rcB.negotiate()
+	sessB := rcB.sessionSetup("alice", "test123", sessA)
+	if got, _ := createWith(rcB, sessB, rcB.treeConnect(sessB, `\\srv\share`), buildDH2C(fileID)); got != smb2.StatusSuccess {
+		t.Errorf("reconnect = 0x%08X, want SUCCESS", uint32(got))
+	}
+
+	<-doneA
+	clientB.Close()
+	<-doneB
+	opts.Durable.Expire(time.Now().Add(time.Hour))
+	if n := opts.Sessions.len(); n != 0 {
+		t.Errorf("the session index still holds %d entries", n)
+	}
+}
+
+// TestFixSessionIndex_DetachedHandleStaysWithItsUser proves nobody else can
+// take or close the handles a superseded session leaves behind.
+func TestFixSessionIndex_DetachedHandleStaysWithItsUser(t *testing.T) {
+	f := newIdxFixture(t)
+	connA := f.connect(t)
+	sessA, treeA := connA.auth(t, 1, "alice", "test123", 0)
+	durable := durableLockedOpen(t, connA, sessA, treeA, "band")
+
+	// bob names alice's session: it stays as it is.
+	connB := f.connect(t)
+	bob, bobTree := connB.auth(t, 1, "bob", "hunter2", sessA.ID)
+	if sessA.GetOpen(durable.FileID) == nil {
+		t.Fatal("another user closed the session")
+	}
+
+	connA2 := f.connect(t)
+	alice, aliceTree := connA2.auth(t, 1, "alice", "test123", sessA.ID)
+	if got := connB.reclaim(t, bob, bobTree, "band", durable.FileID); got == smb2.StatusSuccess {
+		t.Fatal("another user took the handle over")
+	}
+	// Reusing the CreateGuid replaces a waiting handle, but only one's own.
+	var dh2q [32]byte
+	dh2q[16] = 0x9E
+	mine := connB.create(t, bob, bobTree, "bobs", smb2.AccessGenericRead, 0,
+		smb2.EncodeCreateContexts([]smb2.CreateContext{{Name: tagDH2Q, Data: dh2q[:]}}))
+	if mine.IsDurable || fdClosed(durable) {
+		t.Fatal("another user displaced the handle")
+	}
+	if got := connA2.reclaim(t, alice, aliceTree, "band", durable.FileID); got != smb2.StatusSuccess {
+		t.Errorf("the owner's reconnect = 0x%08X, want SUCCESS", uint32(got))
+	}
+	releaseConnOpens(connA2.hs.h.Sessions, nil)
+	releaseConnOpens(connB.hs.h.Sessions, nil)
+}
+
+// TestFixSessionIndex_NewClientGuidReleasesDurable covers a client that comes
+// back with another ClientGuid. It can never reclaim its old handles, so they
+// must not keep it from opening the files again.
+func TestFixSessionIndex_NewClientGuidReleasesDurable(t *testing.T) {
+	f := newIdxFixture(t)
+	connA := f.connect(t)
+	loaded := loadSession(t, connA, 1, "alice", "test123")
+
+	connB := f.connect(t)
+	connB.hs.conn.ClientGuid[0]++
+	connB.auth(t, 1, "alice", "test123", loaded.sess.ID)
+	loaded.assertFullyReleased(t)
+}
+
 // --- the owning connection, end to end --------------------------------------
 
 // TestFixSessionIndex_SupersededConnectionShutsDownCleanly drives two real
@@ -1205,7 +1399,7 @@ func TestFixSessionIndex_SupersededConnectionShutsDownCleanly(t *testing.T) {
 
 	// A's next request must be told its session is gone, and A must then shut
 	// itself down — the client is owed that answer before the socket dies.
-	rcA.send(smb2.Header{Command: smb2.CommandEcho, MessageID: 99, SessionID: sessA},
+	rcA.send(smb2.Header{Command: smb2.CommandEcho, MessageID: 5, SessionID: sessA},
 		[]byte{0x04, 0x00, 0x00, 0x00})
 	if got := rcA.recvStatus(); got != smb2.StatusUserSessionDeleted {
 		t.Errorf("ECHO on a superseded session = 0x%08X, want STATUS_USER_SESSION_DELETED", uint32(got))
@@ -1237,6 +1431,85 @@ func TestFixSessionIndex_SupersededConnectionShutsDownCleanly(t *testing.T) {
 	if after := settledGoroutines(t); after > baseGoroutines+2 {
 		t.Errorf("goroutine count %d after the connections ended, baseline %d — "+
 			"a superseded connection left goroutines behind", after, baseGoroutines)
+	}
+}
+
+// TestFixSessionIndex_EncryptedFrameStaysInItsSession proves an encrypted frame
+// can only carry messages for the session whose keys sealed it. The transform
+// header and the messages inside each name a session, and only the first was
+// checked: bob could put alice's SessionId inside a frame sealed with his own
+// keys, and because the frame was encrypted her signature was not asked for.
+func TestFixSessionIndex_EncryptedFrameStaysInItsSession(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		inner   []string // whose SessionId each member of the chain names
+		related bool
+		want    bool
+	}{
+		{"own session", []string{"bob"}, false, true},
+		{"own session, related chain", []string{"bob", "bob"}, true, true},
+		{"another session", []string{"alice"}, false, false},
+		{"another session later in the chain", []string{"bob", "alice"}, false, false},
+		{"another session in a related request", []string{"bob", "alice"}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			opts := ConnOptions{
+				MaxIOSize: 1 << 20,
+				Users:     fixSessionUsers(),
+				Shares:    []config.ShareConfig{{Name: "share", Path: dir}},
+				Sessions:  NewSessionIndex(),
+			}
+			client, done := serveConnPair(t, context.Background(), opts)
+			rc := newRawClient(t, client)
+			rc.negotiate()
+			ids, trees := map[string]uint64{}, map[string]uint32{}
+			for user, pw := range map[string]string{"alice": "test123", "bob": "hunter2"} {
+				ids[user] = rc.sessionSetup(user, pw, 0)
+				trees[user] = rc.treeConnect(ids[user], `\\srv\share`)
+			}
+
+			// Every member creates a file; the last one is what is checked.
+			var chain []byte
+			last := fmt.Sprintf("file-%d", len(tc.inner)-1)
+			for i, user := range tc.inner {
+				hdr := smb2.Header{Command: smb2.CommandCreate, CreditCharge: 1,
+					MessageID: rc.nextID(), SessionID: ids[user], TreeID: trees[user]}
+				if tc.related && i > 0 {
+					hdr.Flags = smb2.FlagRelatedOps
+				}
+				body := buildCreateBodyShare(fmt.Sprintf("file-%d", i), smb2.CreateDispositionOpenIf, 0,
+					smb2.AccessGenericRead|smb2.AccessGenericWrite, 0, nil)
+				msg := make([]byte, (smb2.HeaderSize+len(body)+7)&^7)
+				if i < len(tc.inner)-1 {
+					hdr.NextCommand = uint32(len(msg))
+				}
+				if err := smb2.EncodeHeader(msg[:smb2.HeaderSize], hdr); err != nil {
+					t.Fatal(err)
+				}
+				copy(msg[smb2.HeaderSize:], body)
+				chain = append(chain, msg...)
+			}
+			sealed, err := smb3.EncryptTransform(uint16(smb2.CipherAES256GCM),
+				opts.Sessions.get(ids["bob"]).C2SCipherKey, ids["bob"], chain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc.sendFrame(sealed)
+
+			// Either a response arrives or the server drops the connection.
+			_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+			_, err = transport.ReadFrame(rc.br, transport.MaxFrameSize)
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal("the server neither answered nor dropped the connection")
+			}
+			client.Close()
+			<-done // its handles are gone before the next test counts them
+			_, err = os.Stat(filepath.Join(dir, last))
+			if created := err == nil; created != tc.want {
+				t.Errorf("the file was created: %v, want %v", created, tc.want)
+			}
+		})
 	}
 }
 
@@ -1288,6 +1561,13 @@ type rawClient struct {
 	t  *testing.T
 	c  net.Conn
 	br *bufio.Reader
+	id uint64 // last MessageId used by the methods that choose one themselves
+}
+
+// nextID returns the next MessageId, which a connection may use only once.
+func (rc *rawClient) nextID() uint64 {
+	rc.id++
+	return rc.id
 }
 
 func newRawClient(t *testing.T, c net.Conn) *rawClient {
@@ -1314,7 +1594,7 @@ func (rc *rawClient) send(hdr smb2.Header, body []byte) {
 
 func (rc *rawClient) recv() (smb2.Header, []byte) {
 	rc.t.Helper()
-	_ = rc.c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_ = rc.c.SetReadDeadline(time.Now().Add(time.Minute))
 	frame, err := transport.ReadFrame(rc.br, transport.MaxFrameSize)
 	if err != nil {
 		rc.t.Fatalf("read frame: %v", err)
@@ -1350,7 +1630,7 @@ func (rc *rawClient) sessionSetup(user, pw string, prev uint64) uint64 {
 	binary.LittleEndian.PutUint32(neg[12:], ntlm.NegotiateUnicode|ntlm.NegotiateNTLM|
 		ntlm.NegotiateExtendedSessionSecurity|ntlm.NegotiateAlwaysSign|ntlm.NegotiateVersion)
 
-	_, _, frame := sessionSetupFrame(neg, 1, 0)
+	_, _, frame := sessionSetupFrame(neg, rc.nextID(), 0)
 	rc.sendFrame(frame)
 	hdr, body := rc.recv()
 	if smb2.Status(hdr.Status) != smb2.StatusMoreProcessingReq {
@@ -1364,7 +1644,7 @@ func (rc *rawClient) sessionSetup(user, pw string, prev uint64) uint64 {
 	copy(leg.challenge8[:], chal[24:32])
 
 	auth := buildAuthenticate(rc.t, leg, user, "WORKGROUP", pw, true, nil)
-	_, _, frame = sessionSetupFrameWithPrev(auth.secBuf, 2, leg.sessionID, prev)
+	_, _, frame = sessionSetupFrameWithPrev(auth.secBuf, rc.nextID(), leg.sessionID, prev)
 	rc.sendFrame(frame)
 	if hdr, _ = rc.recv(); smb2.Status(hdr.Status) != smb2.StatusSuccess {
 		rc.t.Fatalf("type-3 leg status 0x%08X", hdr.Status)
@@ -1374,8 +1654,8 @@ func (rc *rawClient) sessionSetup(user, pw string, prev uint64) uint64 {
 
 func (rc *rawClient) treeConnect(sessID uint64, path string) uint32 {
 	rc.t.Helper()
-	rc.send(smb2.Header{Command: smb2.CommandTreeConnect, MessageID: 3, SessionID: sessID},
-		buildTreeConnectBody(path))
+	rc.send(smb2.Header{Command: smb2.CommandTreeConnect, MessageID: rc.nextID(), SessionID: sessID,
+		CreditResponse: 4}, buildTreeConnectBody(path))
 	hdr, _ := rc.recv()
 	if smb2.Status(hdr.Status) != smb2.StatusSuccess {
 		rc.t.Fatalf("tree-connect status 0x%08X", hdr.Status)
@@ -1385,7 +1665,7 @@ func (rc *rawClient) treeConnect(sessID uint64, path string) uint32 {
 
 func (rc *rawClient) create(sessID uint64, treeID uint32, name string) [16]byte {
 	rc.t.Helper()
-	rc.send(smb2.Header{Command: smb2.CommandCreate, MessageID: 4, SessionID: sessID, TreeID: treeID},
+	rc.send(smb2.Header{Command: smb2.CommandCreate, MessageID: rc.nextID(), SessionID: sessID, TreeID: treeID},
 		buildCreateBodyShare(name, smb2.CreateDispositionOpenIf, 0,
 			smb2.AccessGenericRead|smb2.AccessGenericWrite, 0, nil))
 	hdr, body := rc.recv()

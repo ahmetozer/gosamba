@@ -76,7 +76,7 @@ func drainEvents(w *Watcher, d time.Duration) {
 // One watcher is created per SMB2 CHANGE_NOTIFY request, so an ordinary
 // client using directory notifications leaked steadily.
 func TestCloseUnblocksWatch(t *testing.T) {
-	w, err := New(t.TempDir())
+	w, err := New(realTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestCloseUnblocksWatch(t *testing.T) {
 // while the loop is running: it must not panic (double channel close,
 // double fd close) and must leave the loop stopped exactly once.
 func TestCloseIdempotentAndConcurrent(t *testing.T) {
-	w, err := New(t.TempDir())
+	w, err := New(realTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestCloseIdempotentAndConcurrent(t *testing.T) {
 // cancelled immediately. Watch must refuse rather than run against released
 // descriptors, and Events must still end so a reader is not stranded.
 func TestCloseBeforeWatch(t *testing.T) {
-	w, err := New(t.TempDir())
+	w, err := New(realTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestCloseBeforeWatch(t *testing.T) {
 // directory itself, and the watcher must not pay to watch the subtree whose
 // events the caller then discards.
 func TestNewWatcherNonRecursive(t *testing.T) {
-	root := t.TempDir()
+	root := realTempDir(t)
 	sub := filepath.Join(root, "sub")
 	if err := os.Mkdir(sub, 0o755); err != nil {
 		t.Fatal(err)
@@ -239,7 +239,7 @@ func TestNewWatcherNonRecursive(t *testing.T) {
 // TestNewStillRecursive pins the behaviour of the existing constructor:
 // dispatch.go calls New(path) and must keep getting a whole-subtree watch.
 func TestNewStillRecursive(t *testing.T) {
-	root := t.TempDir()
+	root := realTempDir(t)
 	if err := os.Mkdir(filepath.Join(root, "sub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +261,7 @@ func TestNewStillRecursive(t *testing.T) {
 // of descriptors is not.
 func TestWatchDescriptorsBoundedForLargeDirectory(t *testing.T) {
 	const numFiles = 600
-	dir := t.TempDir()
+	dir := realTempDir(t)
 	for i := 0; i < numFiles; i++ {
 		p := filepath.Join(dir, fmt.Sprintf("f%03d.dat", i))
 		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
@@ -300,7 +300,7 @@ func TestWatchDescriptorsBoundedForLargeDirectory(t *testing.T) {
 // ordinary in-place write afterwards is still reported instead of vanishing
 // into the old unlinked vnode.
 func TestAtomicSaveByRenameKeepsReportingWrites(t *testing.T) {
-	dir := t.TempDir()
+	dir := realTempDir(t)
 	target := filepath.Join(dir, "doc.txt")
 	if err := os.WriteFile(target, []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
@@ -343,7 +343,7 @@ func TestAtomicSaveByRenameKeepsReportingWrites(t *testing.T) {
 // one notify request at a time, and on darwin also drains the shared watch
 // budget until later watchers can register nothing but their own root.
 func TestWatchesReleasedOnClose(t *testing.T) {
-	root := t.TempDir()
+	root := realTempDir(t)
 	sub := filepath.Join(root, "sub")
 	if err := os.Mkdir(sub, 0o755); err != nil {
 		t.Fatal(err)
@@ -381,5 +381,37 @@ func TestWatchesReleasedOnClose(t *testing.T) {
 	defer w.Close()
 	if dirs, _ := w.watchCounts(); dirs != 2 {
 		t.Fatalf("after %d watcher lifetimes a new watcher registered %d directory watches, want 2", lifetimes, dirs)
+	}
+}
+
+// realTempDir is a temporary folder without symlinks in its path, which macOS has
+// there.
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestFixWatcher_RefusesSymlinks: what a share watches must not lead outside, also
+// if a folder on the way was replaced after the path was checked.
+func TestFixWatcher_RefusesSymlinks(t *testing.T) {
+	dir, outside := realTempDir(t), realTempDir(t)
+	if err := os.Mkdir(filepath.Join(outside, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"link", "link/sub"} {
+		for _, recursive := range []bool{false, true} {
+			w, err := NewWatcher(filepath.Join(dir, path), recursive)
+			if err == nil {
+				w.Close()
+				t.Errorf("%s (recursive %v) is watched", path, recursive)
+			}
+		}
 	}
 }

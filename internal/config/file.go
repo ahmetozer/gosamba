@@ -36,6 +36,9 @@ type FileShare struct {
 	Path     string `toml:"path"`
 	ReadOnly bool   `toml:"read_only"`
 	GuestOK  bool   `toml:"guest_ok"`
+
+	TimeMachine        bool    `toml:"time_machine"`
+	TimeMachineMaxSize *string `toml:"time_machine_max_size"`
 }
 
 type FileUser struct {

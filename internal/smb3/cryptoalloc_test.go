@@ -300,6 +300,42 @@ func TestDecryptTransformMatchesReference(t *testing.T) {
 	}
 }
 
+// TestEncryptInPlace compares it with the reference for every cipher and size,
+// with room for the tag and without, and checks which buffer the frame is in.
+func TestEncryptInPlace(t *testing.T) {
+	for _, cc := range cryptoAllocCiphers {
+		key := cryptoAllocKey(cc.keyLen, 0x33)
+		for _, n := range cryptoAllocSizes {
+			for _, spare := range []int{0, TagSize} {
+				plain := cryptoAllocPayload(n)
+				buf := make([]byte, TransformHeaderSize+n, TransformHeaderSize+n+spare)
+				for i := range TransformHeaderSize {
+					buf[i] = 0xEE // old content of the room must not reach the wire
+				}
+				copy(buf[TransformHeaderSize:], plain)
+				got, err := EncryptInPlace(cc.cipher, key, 77, buf)
+				if err != nil {
+					t.Fatalf("%s/%d: %v", cc.name, n, err)
+				}
+				_, nonceLen, _ := newAEAD(cc.cipher, key)
+				want, err := refEncryptTransform(cc.cipher, key, 77, plain, bytes.Clone(frameNonce(got, nonceLen)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got, want) {
+					t.Fatalf("%s/%d/spare %d: frame differs from the reference", cc.name, n, spare)
+				}
+				if spare == TagSize && &got[0] != &buf[0] {
+					t.Errorf("%s/%d: the frame is in another buffer", cc.name, n)
+				}
+			}
+		}
+		if _, err := EncryptInPlace(cc.cipher, key, 1, make([]byte, TransformHeaderSize-1)); err == nil {
+			t.Errorf("%s: a buffer without room for the header was accepted", cc.name)
+		}
+	}
+}
+
 // TestDecryptTransformInPlaceIsAllocationFree proves the point of the change:
 // with the transport's headroom present, decrypting a large frame no longer
 // allocates anything proportional to the payload.

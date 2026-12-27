@@ -1,6 +1,7 @@
 package parent
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 
@@ -120,5 +121,15 @@ func TestDcerpcBindAck_RejectsNDR64(t *testing.T) {
 	}
 	if res1 != 2 {
 		t.Errorf("ctx 1 (NDR64): want result=2 (provider_rejection), got %d", res1)
+	}
+}
+
+// A character outside the Basic Multilingual Plane is two UTF-16 code units.
+func TestBuildNetShareEnumAllResponse_Emoji(t *testing.T) {
+	stub := buildNetShareEnumAllResponse([]config.ShareConfig{{Name: "s😀"}})
+	// max_count 4 (s, two halves, NUL), offset 0, actual_count 4, the units.
+	want := []byte{4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 's', 0, 0x3d, 0xd8, 0x00, 0xde, 0, 0}
+	if !bytes.Contains(stub, want) {
+		t.Errorf("share name not in the response: % x", stub)
 	}
 }

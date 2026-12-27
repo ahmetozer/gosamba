@@ -149,6 +149,7 @@ func (cw *connWriter) Write(p []byte) (int, error) {
 // run is the single goroutine that writes to the socket.
 func (cw *connWriter) run() {
 	defer close(cw.done)
+	defer contain(cw.log, "the writer of a connection", cw.fail)
 	for {
 		select {
 		case buf := <-cw.q:
@@ -186,15 +187,20 @@ func (cw *connWriter) writeOne(buf []byte) bool {
 		if cw.log != nil {
 			cw.log.Debug("response write failed; dropping connection", "err", err)
 		}
-		// The socket is broken: drop the backlog and let the read side notice.
-		cw.discard.Store(true)
-		cw.signalClose()
-		if cw.kill != nil {
-			cw.kill()
-		}
+		cw.fail()
 		return false
 	}
 	return true
+}
+
+// fail drops the backlog and lets the read side notice that the connection is
+// broken.
+func (cw *connWriter) fail() {
+	cw.discard.Store(true)
+	cw.signalClose()
+	if cw.kill != nil {
+		cw.kill()
+	}
 }
 
 // stall tears the connection down because the peer has stopped reading.
@@ -203,11 +209,7 @@ func (cw *connWriter) stall(reason string) {
 		cw.log.Warn("dropping connection: "+reason,
 			"queued_bytes", cw.queued.Load(), "depth", writeQueueDepth)
 	}
-	cw.discard.Store(true)
-	cw.signalClose()
-	if cw.kill != nil {
-		cw.kill()
-	}
+	cw.fail()
 }
 
 // signalClose refuses further sends. It is idempotent and never waits, so it is

@@ -243,6 +243,13 @@ func TestAsyncTable_PreCancelBounded(t *testing.T) {
 	if n > maxPreCancelled {
 		t.Errorf("remembered %d cancels, cap is %d", n, maxPreCancelled)
 	}
+
+	// And the set must not stay full of cancels that came too late.
+	reg := &notifyReg{cancel: make(chan struct{})}
+	d.registerNotify(maxPreCancelled*4-1, reg)
+	if !reg.cancelled {
+		t.Error("the last cancel was forgotten")
+	}
 }
 
 // TestServeConn_AbortStillDeliversFinalResponse drives a real connection to the

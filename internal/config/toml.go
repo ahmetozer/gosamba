@@ -27,10 +27,12 @@ const (
 //   - key = true | false
 //   - key = ["a", "b", ...] string arrays
 //
-// Unknown keys are silently ignored (matches BurntSushi default), with one
-// deliberate exception: an unknown key inside a [[user]] table is an error,
-// because a misspelled key there fails open rather than merely being ignored
-// (see applyUserKV).
+// Unknown keys and tables are silently ignored (matches BurntSushi default),
+// with one deliberate exception: an unknown key inside a [[share]] or [[user]]
+// table is an error, because a misspelled key there fails open rather than
+// merely being ignored (see applyShareKV and applyUserKV). For the same reason
+// it is an error to write these two tables with single brackets, which would
+// ignore everything in them.
 func decodeTOMLFile(path string, f *File) error {
 	fh, err := os.Open(path)
 	if err != nil {
@@ -85,6 +87,8 @@ func decodeTOMLFile(path string, f *File) error {
 				cur = secServer
 			case "log":
 				cur = secLog
+			case "share", "user":
+				return fmt.Errorf("line %d: write [[%s]] instead of [%s]", lineNum, name, name)
 			default:
 				cur = secRoot
 			}
@@ -251,7 +255,23 @@ func applyShareKV(sh *FileShare, key, valStr string, lineNum int) error {
 			return err
 		}
 		sh.GuestOK = b
-		// unknown keys silently ignored
+	case "time_machine":
+		b, err := parseBool(valStr, lineNum)
+		if err != nil {
+			return err
+		}
+		sh.TimeMachine = b
+	case "time_machine_max_size":
+		s, err := parseString(valStr, lineNum)
+		if err != nil {
+			return err
+		}
+		sh.TimeMachineMaxSize = &s
+	default:
+		// Strict for the same reason as [[user]]: "readonly" would leave the
+		// share writable, and "time_machine_maxsize" would leave a backup free
+		// to fill the disk.
+		return fmt.Errorf("unknown key %q in [[share]] table", key)
 	}
 	return nil
 }
@@ -283,8 +303,8 @@ func applyUserKV(u *FileUser, key, valStr string, lineNum int) error {
 		}
 		u.AllowShares = arr
 	default:
-		// Unlike every other table, a typo here is a security bug rather than
-		// a cosmetic one, so [[user]] is strict. "nt_hsah" would leave the
+		// Unlike in [server] and [log], a typo here is a security bug rather
+		// than a cosmetic one, so [[user]] is strict. "nt_hsah" would leave the
 		// account with no hash and "allow_share" would leave allow_shares
 		// unset — which means every share. Both fail open, and both look
 		// perfectly fine in the config file. Refuse to start instead.

@@ -432,7 +432,7 @@ func TestFix_ReExecWorkerRefusesPastLimit(t *testing.T) {
 	defer server.Close()
 	defer client.Close()
 
-	err := reExecWorker(server, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	err := reExecWorker(server, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	if !errors.Is(err, errWorkerLimit) {
 		t.Fatalf("reExecWorker at the limit returned %v, want errWorkerLimit", err)
 	}
@@ -449,7 +449,7 @@ func TestFix_ReExecWorkerReleasesSlotOnSpawnFailure(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	for i := 0; i < 5; i++ {
 		// net.Pipe exposes no descriptor, so this always fails before Start.
-		if err := reExecWorker(server, log); err == nil || errors.Is(err, errWorkerLimit) {
+		if err := reExecWorker(server, log, nil); err == nil || errors.Is(err, errWorkerLimit) {
 			t.Fatalf("attempt %d: got %v, want a non-limit spawn failure", i, err)
 		}
 	}

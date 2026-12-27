@@ -64,7 +64,7 @@ func TestDirStream_WriteReadRoundTrip(t *testing.T) {
 
 	d, sess, tree := newTestDispatcher(t, shareDir)
 	const stream = "com.apple.metadata:_kMDItemUserTags"
-	createReq := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}
+	createReq := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}
 	hdr := smb2.Header{Command: smb2.CommandCreate}
 
 	// --- Handle 1: CREATE the stream on the directory, WRITE, CLOSE ---
@@ -115,8 +115,8 @@ func TestDirStream_WriteReadRoundTrip(t *testing.T) {
 	if open2 == nil {
 		t.Fatal("reopened directory stream not registered")
 	}
-	if !bytes.Equal(open2.streamBuf, payload) {
-		t.Fatalf("reopened directory streamBuf = %q, want %q", open2.streamBuf, payload)
+	if got := readAll(t, d, sess, open2.FileID, 100); !bytes.Equal(got, payload) {
+		t.Fatalf("reopened directory stream = %q, want %q", got, payload)
 	}
 
 	// The directory itself is untouched by all of this.
@@ -231,7 +231,7 @@ func TestDirStream_StreamInformation(t *testing.T) {
 	}
 
 	// Also check that listStreams itself sees it (the `xattr -l <dir>` path).
-	streams, err := listStreams(sub)
+	streams, err := listStreams(fileRef{path: sub})
 	if err != nil {
 		t.Fatalf("listStreams on a directory: %v", err)
 	}
@@ -293,14 +293,12 @@ func TestDirStream_AFPInfoSynthesizedOnDir(t *testing.T) {
 	if open == nil {
 		t.Fatal("AFP_AfpInfo directory stream not registered")
 	}
-	if len(open.streamBuf) != afpInfoSize {
-		t.Fatalf("AFP_AfpInfo blob = %d bytes, want %d", len(open.streamBuf), afpInfoSize)
+	blob := readAll(t, d, sess, open.FileID, 100)
+	if len(blob) != afpInfoSize {
+		t.Fatalf("AFP_AfpInfo blob = %d bytes, want %d", len(blob), afpInfoSize)
 	}
-	if !bytes.Equal(open.streamBuf[:8], []byte{'A', 'F', 'P', 0, 0, 0, 1, 0}) {
-		t.Fatalf("AFP_AfpInfo header = %x, want signature+version", open.streamBuf[:8])
-	}
-	if !open.streamSynthetic {
-		t.Fatal("fabricated AFP_AfpInfo must be flagged synthetic so a read-only open doesn't persist it")
+	if !bytes.Equal(blob[:8], []byte{'A', 'F', 'P', 0, 0, 0, 1, 0}) {
+		t.Fatalf("AFP_AfpInfo header = %x, want signature+version", blob[:8])
 	}
 
 	// A read-only open must not litter the directory with a metadata xattr.
@@ -337,12 +335,12 @@ func TestDirStream_ContainmentStillEnforced(t *testing.T) {
 	for _, name := range []string{"../victim", "escape", "escape/tag"} {
 		var buf bytes.Buffer
 		d.handleCreateNamedStream(&buf, hdr, sess, tree,
-			smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}, name, "tag")
+			smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}, name, "tag")
 		if got := frameStatus(t, &buf); got == smb2.StatusSuccess {
 			t.Fatalf("stream CREATE on %q escaped the share", name)
 		}
 	}
-	if names, err := listXattrNames(victim); err == nil {
+	if names, err := listXattrNames(fileRef{path: victim}); err == nil {
 		for _, n := range names {
 			if n == "user.gosamba.ads.tag" {
 				t.Fatal("a stream write landed outside the share")
@@ -356,7 +354,7 @@ func TestDirStream_ContainmentStillEnforced(t *testing.T) {
 	// A base object that simply is not there is still OBJECT_NAME_NOT_FOUND.
 	var buf bytes.Buffer
 	d.handleCreateNamedStream(&buf, hdr, sess, tree,
-		smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}, "nosuchdir", "tag")
+		smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}, "nosuchdir", "tag")
 	if got := frameStatus(t, &buf); got != smb2.StatusObjectNameNotFound {
 		t.Fatalf("stream on a missing base = %#x, want OBJECT_NAME_NOT_FOUND", uint32(got))
 	}

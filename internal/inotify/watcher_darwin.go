@@ -195,6 +195,10 @@ type Watcher struct {
 	close      chan struct{}
 	eventsOnce sync.Once
 	Events     chan InotifyEvent
+
+	// Do is for Linux. Here nothing sets it, because only a whole process can act
+	// as another user.
+	Do func(func()) error
 }
 
 // New creates a recursive kqueue watcher for the specified path.
@@ -357,7 +361,8 @@ func (w *Watcher) watchTree(path string, forceRoot bool) error {
 	})
 }
 
-// addDir opens path, snapshots it, and registers it with kqueue. Safe to
+// addDir opens path, snapshots it, and registers it with kqueue. A path with a
+// symlink in it is refused: a share must not tell of changes outside. Safe to
 // call concurrently with Watch's event loop. It registers only path itself;
 // callers that need pre-existing children covered too (e.g. a directory
 // reactively discovered via FolderCreate/MovedTo) must use watchTree
@@ -385,7 +390,7 @@ func (w *Watcher) addDir(path string, force bool) error {
 		w.noteDegraded(path)
 		return nil
 	}
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_EVTONLY, 0)
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_EVTONLY|unix.O_NOFOLLOW_ANY, 0)
 	if err != nil {
 		w.budget.release(1, 0)
 		return fmt.Errorf("failed to open %s: %w", path, err)
@@ -438,7 +443,7 @@ func (w *Watcher) addFile(path string) error {
 		w.noteDegraded(path)
 		return nil
 	}
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_EVTONLY, 0)
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_EVTONLY|unix.O_NOFOLLOW_ANY, 0)
 	if err != nil {
 		w.budget.release(0, 1)
 		return fmt.Errorf("failed to open %s: %w", path, err)

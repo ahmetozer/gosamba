@@ -747,3 +747,27 @@ func TestFixShareMode_TwoDataOpensStillConflict(t *testing.T) {
 	}
 	f.assertNoReservations("the exclusive handle closed")
 }
+
+// TestFixShareMode_DetachedHandleBlocksNoLongerThanItsTimeout: only a sweep every
+// 30 seconds ended the handles of clients that did not come back, so their files
+// stayed refused for up to that much longer.
+func TestFixShareMode_DetachedHandleBlocksNoLongerThanItsTimeout(t *testing.T) {
+	f := newIdxFixture(t)
+	c := f.connect(t)
+	sess, tree := c.auth(t, 1, "alice", "test123", 0)
+	const timeout = 300 * time.Millisecond
+	o := c.create(t, sess, tree, "f", smb2.AccessGenericAll, shareNone,
+		smb2.EncodeCreateContexts([]smb2.CreateContext{buildDH2Q(timeout)}))
+	detached := time.Now()
+	releaseConnOpens(c.hs.h.Sessions, f.dur)
+	if !shareModeHeld(o) {
+		t.Fatal("the handle gave up its deny mode while its client can still come back")
+	}
+	waitFor(t, "the handle to end", func() bool { return !shareModeHeld(o) })
+	if d := time.Since(detached); d < timeout {
+		t.Errorf("the handle ended after %v, before its timeout of %v", d, timeout)
+	}
+	other := f.connect(t)
+	sess, tree = other.auth(t, 1, "bob", "hunter2", 0)
+	other.closeOpen(t, sess, other.create(t, sess, tree, "f", smb2.AccessGenericAll, shareNone, nil))
+}

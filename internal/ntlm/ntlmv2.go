@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 )
 
@@ -23,7 +24,14 @@ func NTOWFv2(ntHash [16]byte, username, domain string) [16]byte {
 }
 
 func utf16leUpper(s string) []byte {
-	upper := strings.ToUpper(s)
+	// Clients upper-case the name one UTF-16 code unit at a time, so characters
+	// that take two units keep their case.
+	upper := strings.Map(func(r rune) rune {
+		if r > 0xFFFF {
+			return r
+		}
+		return unicode.ToUpper(r)
+	}, s)
 	encoded := utf16.Encode([]rune(upper))
 	out := make([]byte, len(encoded)*2)
 	for i, c := range encoded {

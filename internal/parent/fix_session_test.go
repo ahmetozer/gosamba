@@ -180,7 +180,7 @@ func fixSessionUsers() []config.UserConfig {
 	mk := func(name, pw string) config.UserConfig {
 		return config.UserConfig{
 			Name: name, NTHash: userdb.NTHash(pw),
-			SystemUser: "nobody", SystemUID: 65534, SystemGID: 65534,
+			SystemUID: os.Getuid(), SystemGID: os.Getgid(),
 			AllowShares: []string{"*"},
 		}
 	}
@@ -346,16 +346,78 @@ func TestFixSession_PreviousSessionIdEdgeCases(t *testing.T) {
 	})
 }
 
+// TestFixSession_FinishedSessionKeepsItsUser proves a second type-3 message
+// cannot change who a session belongs to. It is not signed, so anyone on the
+// network path could send one, and turning the session into a guest one also
+// switched off its signing and encryption checks.
+func TestFixSession_FinishedSessionKeepsItsUser(t *testing.T) {
+	for _, tc := range []struct{ name, user, pw string }{
+		{"guest", "", ""},
+		{"another user", "bob", "hunter2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hs := newFixCryptoHarness(t, smb2.CipherAES256GCM, fixSessionUsers())
+			hs.h.Shares = []config.ShareConfig{{Name: "guests", GuestOK: true}}
+			leg := hs.leg1(t, 1)
+			login := func(user, pw string, msgID uint64) error {
+				auth := buildAuthenticate(t, leg, user, "WORKGROUP", pw, false, nil)
+				hdr, body, frame := sessionSetupFrame(auth.secBuf, msgID, leg.sessionID)
+				_, err := hs.h.HandleSessionSetup(hs.pipe, hdr, body, frame)
+				return err
+			}
+			if err := login("alice", "test123", 2); err != nil {
+				t.Fatal(err)
+			}
+			sess := hs.h.Sessions.Get(leg.sessionID)
+			key := append([]byte(nil), sess.SigningKey...)
+
+			if err := login(tc.user, tc.pw, 3); err == nil {
+				t.Error("the second login on a finished session was accepted")
+			}
+			if sess.User.Name != "alice" || sess.IsGuest || !bytes.Equal(sess.SigningKey, key) {
+				t.Errorf("the session now belongs to %q (guest %v)", sess.User.Name, sess.IsGuest)
+			}
+
+			// Logging in again from the start keeps working: it yields a
+			// session of its own and leaves the first one alone.
+			again := fixSessionAuthenticate(t, hs, 4, "alice", "test123", 0)
+			if again == sess || hs.h.Sessions.Get(sess.ID) != sess {
+				t.Error("a new login disturbed the finished session")
+			}
+		})
+	}
+}
+
+// TestFixSession_NoGuestWithRequiredEncryption covers what config.Validate
+// already refuses: a guest has no key, so it must not get a session on a server
+// that requires encryption.
+func TestFixSession_NoGuestWithRequiredEncryption(t *testing.T) {
+	for _, required := range []bool{true, false} {
+		hs := newFixCryptoHarness(t, smb2.CipherAES256GCM, fixSessionUsers())
+		hs.h.Shares = []config.ShareConfig{{Name: "guests", GuestOK: true}}
+		hs.h.RequireEncryption = required
+		leg := hs.leg1(t, 1)
+		auth := buildAuthenticate(t, leg, "", "", "", false, nil)
+		hdr, body, frame := sessionSetupFrame(auth.secBuf, 2, leg.sessionID)
+		sess, err := hs.h.HandleSessionSetup(hs.pipe, hdr, body, frame)
+		if required && (err == nil || sess != nil) {
+			t.Error("a guest logged in although encryption is required")
+		}
+		if !required && (err != nil || !sess.IsGuest) {
+			t.Errorf("guest refused: %v", err)
+		}
+	}
+}
+
 // --- durable reclaim must not downgrade a handle ----------------------------
 
-// TestFixSession_DurableReclaimRefusesReadOnlyDowngrade is the regression test
-// for a reclaim that reported SUCCESS while quietly handing back a read-only
-// descriptor under a GrantedAccess that still promised write. The client does
-// no post-reclaim validation, so the lie surfaced as a failed WRITE mid-stream.
-func TestFixSession_DurableReclaimRefusesReadOnlyDowngrade(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root opens read-only files O_RDWR, so the downgrade cannot be provoked")
-	}
+// TestFixSession_DurableReclaimIsNotDowngraded guards against a reclaim that
+// reports SUCCESS while handing back a read-only descriptor under a
+// GrantedAccess that still promises write. The client does no post-reclaim
+// validation, so the lie would surface as a failed WRITE mid-stream. The
+// reclaimed handle is the original one, so losing write permission on the file
+// in the meantime does not change what it can do.
+func TestFixSession_DurableReclaimIsNotDowngraded(t *testing.T) {
 	shareDir := t.TempDir()
 	path := filepath.Join(shareDir, "rw.txt")
 	if err := os.WriteFile(path, []byte("hello"), 0o644); err != nil {
@@ -364,13 +426,6 @@ func TestFixSession_DurableReclaimRefusesReadOnlyDowngrade(t *testing.T) {
 	d, sess, _, tbl := newDurableDispatcher(t, shareDir)
 
 	fileID, createGuid := fixSessionDurableCreate(t, d, sess, "rw.txt")
-	open := sess.GetOpen(fileID)
-	if open == nil {
-		t.Fatal("durable open missing from the session")
-	}
-	if open.GrantedAccess&durableWriteAccess == 0 {
-		t.Fatalf("GrantedAccess 0x%08X carries no write bit; the test proves nothing", open.GrantedAccess)
-	}
 
 	// Drop the connection, then make the file unwritable underneath us.
 	sess.RemoveOpen(fileID)
@@ -378,21 +433,20 @@ func TestFixSession_DurableReclaimRefusesReadOnlyDowngrade(t *testing.T) {
 	if err := os.Chmod(path, 0o444); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
 
 	sess2 := &Session{}
 	sess2.AddTree(d.Shares[0])
 	status, _ := fixSessionDurableReconnect(t, d, sess2, "rw.txt", fileID, createGuid)
-	if status != smb2.StatusObjectNameNotFound {
-		t.Fatalf("reclaim status = 0x%08X, want OBJECT_NAME_NOT_FOUND (the client must re-open fresh)", status)
+	if status != smb2.StatusSuccess {
+		t.Fatalf("reclaim status = 0x%08X, want SUCCESS", status)
 	}
-	if sess2.OpenCount() != 0 {
-		t.Error("a refused reclaim still installed a handle in the session")
+	if _, err := sess2.GetOpen(fileID).File.WriteAt([]byte("H"), 0); err != nil {
+		t.Errorf("reclaimed handle reports write access but cannot write: %v", err)
 	}
 }
 
-// TestFixSession_DurableReclaimStillWorksWhenWritable is the positive control:
-// the refusal must be limited to the downgrade case.
+// TestFixSession_DurableReclaimStillWorksWhenWritable is the ordinary case: the
+// file did not change while the client was away.
 func TestFixSession_DurableReclaimStillWorksWhenWritable(t *testing.T) {
 	shareDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(shareDir, "rw.txt"), []byte("hello"), 0o644); err != nil {
@@ -441,7 +495,7 @@ func TestFixSession_DurableReclaimReadOnlyShareStillReclaims(t *testing.T) {
 	if open == nil {
 		t.Fatal("durable open missing from the session")
 	}
-	if open.GrantedAccess&durableWriteAccess != 0 {
+	if open.GrantedAccess&smb2.AccessFileWriteData != 0 {
 		t.Fatalf("read-only share granted write bits (0x%08X)", open.GrantedAccess)
 	}
 

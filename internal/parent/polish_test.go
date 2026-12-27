@@ -69,8 +69,12 @@ func TestF9_BirthTimeFileBasicInfo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Sleep briefly to ensure mtime and btime could differ.
-	time.Sleep(10 * time.Millisecond)
+	// The times must differ, or the fallback would look right too. A modification
+	// time before the creation would move that on a Mac.
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
 
 	st, err := os.Lstat(path)
 	if err != nil {

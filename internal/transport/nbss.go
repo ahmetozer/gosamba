@@ -32,16 +32,9 @@ var (
 // ReadFrame reads one NBSS SESSION_MESSAGE frame and returns its payload.
 // Frames larger than maxSize return ErrFrameTooLarge before the payload is read.
 func ReadFrame(r io.Reader, maxSize uint32) ([]byte, error) {
-	var hdr [4]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+	length, err := readFrameLength(r, maxSize)
+	if err != nil {
 		return nil, err
-	}
-	if hdr[0] != frameTypeSessionMessage {
-		return nil, fmt.Errorf("%w: 0x%02x", ErrUnsupportedFrameType, hdr[0])
-	}
-	length := uint32(hdr[1])<<16 | uint32(hdr[2])<<8 | uint32(hdr[3])
-	if length > maxSize {
-		return nil, fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, length, maxSize)
 	}
 	if length == 0 {
 		return []byte{}, nil
@@ -58,6 +51,42 @@ func ReadFrame(r io.Reader, maxSize uint32) ([]byte, error) {
 		return nil, err
 	}
 	return payload, nil
+}
+
+// ReadFrameGrowing is ReadFrame for a peer that has not logged in. The buffer
+// grows with the bytes that have arrived, to at most twice their number, so
+// that merely announcing a large frame costs the server nothing.
+func ReadFrameGrowing(r io.Reader, maxSize uint32) ([]byte, error) {
+	const firstChunk = 1024
+	length, err := readFrameLength(r, maxSize)
+	if err != nil {
+		return nil, err
+	}
+	payload := []byte{}
+	for have := 0; have < int(length); have = len(payload) {
+		n := min(int(length)-have, max(have, firstChunk))
+		payload = append(payload, make([]byte, n)...)
+		if _, err := io.ReadFull(r, payload[have:]); err != nil {
+			return nil, err
+		}
+	}
+	return payload, nil
+}
+
+// readFrameLength reads and checks the NBSS header of a frame.
+func readFrameLength(r io.Reader, maxSize uint32) (uint32, error) {
+	var hdr [FrameHeaderSize]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, err
+	}
+	if hdr[0] != frameTypeSessionMessage {
+		return 0, fmt.Errorf("%w: 0x%02x", ErrUnsupportedFrameType, hdr[0])
+	}
+	length := uint32(hdr[1])<<16 | uint32(hdr[2])<<8 | uint32(hdr[3])
+	if length > maxSize {
+		return 0, fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, length, maxSize)
+	}
+	return length, nil
 }
 
 // WriteFrame writes one NBSS SESSION_MESSAGE frame as a single Write call,

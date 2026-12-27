@@ -3,6 +3,7 @@ package parent
 import (
 	"encoding/binary"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/ahmetozer/gosamba/internal/config"
 )
@@ -291,13 +292,7 @@ func buildNetShareEnumAllResponse(shares []config.ShareConfig) []byte {
 	writeConfStr := func(s string) {
 		// Conformant+varying UTF-16LE string: max_count(4) + offset(4) + actual_count(4)
 		// + chars (UTF-16LE, NUL-terminated).
-		runes := []uint16{}
-		for _, r := range s {
-			if r > 0xFFFF {
-				r = 0xFFFD
-			}
-			runes = append(runes, uint16(r))
-		}
+		runes := utf16.Encode([]rune(s))
 		runes = append(runes, 0) // NUL
 		count := uint32(len(runes))
 		w32(count) // max_count

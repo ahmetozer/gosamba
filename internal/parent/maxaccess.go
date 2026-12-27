@@ -5,6 +5,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/ahmetozer/gosamba/internal/smb2"
 )
 
 // Access-mask bits (MS-DTYP §2.4.3, MS-SMB2 §2.2.13.1.1 / §2.2.13.1.2).
@@ -63,6 +65,25 @@ const accessWriteBits = accFileWriteData | accFileAppendData | accFileWriteEA |
 	accFileWriteAttributes | accFileDeleteChild | accDelete |
 	accWriteDAC | accWriteOwner
 
+// accMaximumAllowed asks for everything the object's permissions grant.
+const accMaximumAllowed uint32 = 0x02000000
+
+// What a handle must have been opened with to change data. FILE_APPEND_DATA is
+// enough for a WRITE (MS-SMB2 §3.3.5.13), but not to set the size or the
+// allocation (MS-FSA §2.1.5.15.1 and §2.1.5.15.4).
+const (
+	setSizeAccess = smb2.AccessFileWriteData | smb2.AccessGenericWrite | smb2.AccessGenericAll
+	writeAccess   = setSizeAccess | smb2.AccessFileAppendData
+)
+
+// requestedAccess resolves MAXIMUM_ALLOWED in the access a CREATE asks for.
+func requestedAccess(desired, maximal uint32) uint32 {
+	if desired&accMaximumAllowed != 0 {
+		desired |= maximal
+	}
+	return desired
+}
+
 // shareAccessCeiling returns the widest access mask a share may ever report.
 func shareAccessCeiling(readOnly bool) uint32 {
 	if readOnly {
@@ -97,50 +118,42 @@ func narrowAccessMask(ceiling uint32, readable, writable, executable bool) uint3
 	return granted
 }
 
-// maximalAccess reports the access mask for path: the share ceiling narrowed to
+// maximalAccess reports the access mask for name in the folder dir: the share ceiling narrowed to
 // the POSIX permissions the object really grants.
 //
-// The identity tested is the one this PROCESS runs as, which is the identity
-// every filesystem operation on this connection will actually use:
-//
-//   - with the per-user privilege-drop worker enabled, the worker re-execs and
-//     permanently drops (real == effective == saved) to the authenticated
-//     user's uid/gid before serving any request, so the process identity IS the
-//     SMB user;
-//   - without it (not root, or the feature off) every user's I/O runs as the
-//     single server identity anyway.
-//
-// Either way "will a READ/WRITE this handle actually succeed?" is exactly
-// "does the current process have that permission?", which is what
+// The identity tested is the one the calling thread acts as: the session's system
+// user if there is one (see identity.go and RunWorker), else the server itself.
+// It is the identity that every operation on the handle will use, so "will a
+// READ/WRITE this handle actually succeed?" is exactly what
 // faccessat(AT_EACCESS) answers — including ACLs, read-only mounts (EROFS) and
 // immutable flags, none of which a hand-rolled st_mode/uid/gid comparison would
-// see. Real and effective ids are always equal here (the drop sets all three),
-// so AT_EACCESS and the plain real-id check agree.
+// see. AT_EACCESS is essential: a thread that acts as a user keeps root's real
+// id, which the plain check looks at.
 //
 // The one place this is permissive is a server still running as root: root
 // passes W_OK on a mode 0444 file, and the mask says so. That is the truth —
 // root's write really does succeed — and it is not the reported bug, which is a
 // non-root server claiming write access it does not have.
-func maximalAccess(path string, shareReadOnly bool) uint32 {
+func maximalAccess(dir int, name string, shareReadOnly bool) uint32 {
 	ceiling := shareAccessCeiling(shareReadOnly)
 	// Skip the W_OK probe entirely on a read-only share: the ceiling has no
 	// write bit to clear, and the answer could only ever be discarded.
-	writable := ceiling&accessWriteBits != 0 && pathPermits(path, unix.W_OK)
+	writable := ceiling&accessWriteBits != 0 && pathPermits(dir, name, unix.W_OK)
 	return narrowAccessMask(ceiling,
-		pathPermits(path, unix.R_OK),
+		pathPermits(dir, name, unix.R_OK),
 		writable,
-		pathPermits(path, unix.X_OK))
+		pathPermits(dir, name, unix.X_OK))
 }
 
-// pathPermits reports whether the current process may access path in the given
+// pathPermits reports whether the calling thread may access name in the given
 // mode (unix.R_OK / W_OK / X_OK).
 //
 // Only a definite "no" from the kernel clears a right. Any other failure
 // (ENOENT from a racing unlink, ENOSYS/ENOTSUP on an exotic filesystem) is not
 // a permission answer, so the right is left in place and behaviour falls back
 // to the old share-wide mask rather than locking the client out.
-func pathPermits(path string, mode uint32) bool {
-	err := unix.Faccessat(unix.AT_FDCWD, path, mode, unix.AT_EACCESS)
+func pathPermits(dir int, name string, mode uint32) bool {
+	err := unix.Faccessat(dir, name, mode, unix.AT_EACCESS)
 	if err == nil {
 		return true
 	}

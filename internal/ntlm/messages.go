@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"unicode/utf16"
 )
 
 var ErrShortMessage = errors.New("ntlm: message truncated")
@@ -181,9 +182,10 @@ func decodeUTF16LE(b []byte) string {
 	if len(b)%2 != 0 {
 		b = b[:len(b)-1]
 	}
-	r := make([]rune, 0, len(b)/2)
-	for i := 0; i < len(b); i += 2 {
-		r = append(r, rune(uint16(b[i])|uint16(b[i+1])<<8))
+	u := make([]uint16, len(b)/2)
+	for i := range u {
+		u[i] = binary.LittleEndian.Uint16(b[2*i:])
 	}
-	return string(r)
+	// Decode joins surrogate pairs and turns a lone half into U+FFFD.
+	return string(utf16.Decode(u))
 }

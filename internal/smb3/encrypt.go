@@ -27,6 +27,9 @@ const (
 	TransformFlagEncrypted = 0x0001
 	transformAADStart      = 20 // bytes 20..52 are the additional-authenticated-data
 	transformAADLen        = 32
+
+	// TagSize is how much spare capacity EncryptInPlace needs after the message.
+	TagSize = 16
 )
 
 var (
@@ -185,7 +188,26 @@ func DecryptTransform(cipherID uint16, key, frame []byte) ([]byte, uint64, error
 
 // EncryptTransform produces a transform-wrapped frame for plaintext using key.
 // sessID is written into the header so the peer can locate the session.
+//
+// It leaves plaintext alone, at the price of a second buffer and a copy. The
+// response path uses EncryptInPlace instead.
 func EncryptTransform(cipherID uint16, key []byte, sessID uint64, plaintext []byte) ([]byte, error) {
+	buf := make([]byte, TransformHeaderSize+len(plaintext), TransformHeaderSize+len(plaintext)+TagSize)
+	copy(buf[TransformHeaderSize:], plaintext)
+	return EncryptInPlace(cipherID, key, sessID, buf)
+}
+
+// EncryptInPlace turns buf into a transform-wrapped frame. The cleartext
+// message starts at buf[TransformHeaderSize:]; the bytes before it are room for
+// the header and may hold anything. The ciphertext replaces the message, so
+// buf must not be used for anything but the returned frame afterwards.
+//
+// The frame has the length of buf. It is buf itself when buf has TagSize bytes
+// of spare capacity, and a new buffer otherwise.
+func EncryptInPlace(cipherID uint16, key []byte, sessID uint64, buf []byte) ([]byte, error) {
+	if len(buf) < TransformHeaderSize {
+		return nil, ErrShortTransform
+	}
 	aead, nonceLen, err := aeadFor(cipherID, key)
 	if err != nil {
 		return nil, err
@@ -197,25 +219,20 @@ func EncryptTransform(cipherID uint16, key []byte, sessID uint64, plaintext []by
 	if nonceLen > 16 || nonceLen < 8 {
 		return nil, fmt.Errorf("smb3: unusable nonce length %d", nonceLen)
 	}
-	nonce := make([]byte, nonceLen)
-	nextNonce(nonce)
-
-	// Length is just the header; the capacity covers header + ciphertext + tag
-	// so that Seal appends straight into this buffer's spare bytes. Sealing into
-	// a fresh buffer instead (Seal(nil, ...)) allocated a second payload-sized
-	// slice and then copied the whole ciphertext back — two payload-sized
-	// allocations and a full copy per frame.
-	out := make([]byte, TransformHeaderSize, TransformHeaderSize+len(plaintext)+16)
+	out, plaintext := buf[:TransformHeaderSize], buf[TransformHeaderSize:]
+	clear(out)
 	copy(out[:4], transformProtocolID[:])
 	// out[4:20] (Signature) stays zero until the tag is moved into it below; it
 	// is not part of the AAD, so its value during Seal is irrelevant.
-	copy(out[20:20+nonceLen], nonce)
+	nonce := out[20 : 20+nonceLen]
+	nextNonce(nonce)
 	binary.LittleEndian.PutUint32(out[36:], uint32(len(plaintext)))
 	binary.LittleEndian.PutUint16(out[42:], TransformFlagEncrypted)
 	binary.LittleEndian.PutUint64(out[44:], sessID)
 
 	aad := out[transformAADStart : transformAADStart+transformAADLen]
-	// sealed = header(52) || ciphertext(n) || tag(16), written in place.
+	// sealed = header(52) || ciphertext(n) || tag(16). The ciphertext lands
+	// exactly on the plaintext, the one overlap that cipher.AEAD permits.
 	sealed := aead.Seal(out, nonce, plaintext, aad)
 	// On the wire the tag lives in the transform header's Signature field, not
 	// after the ciphertext, so move the trailing 16 bytes to offset 4 and cut

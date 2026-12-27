@@ -3,13 +3,17 @@
 package inotify
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/ahmetozer/gosamba/internal/vfs"
 )
 
 type watchState uint8
@@ -48,9 +52,14 @@ type Watcher struct {
 	recursive bool
 	watchMap  map[int]string
 	Events    chan InotifyEvent
+
+	// Do, if set before Watch, runs what the event loop does with paths, for a
+	// caller that does not want it to happen with the rights of the process.
+	Do func(func()) error
 }
 
-// addWatch registers a single inotify watch on dir.
+// addWatch registers a single inotify watch on dir. It fails with ELOOP if a part
+// of the path is a symlink: a share must not tell of changes outside.
 func (w *Watcher) addWatch(dir string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -59,8 +68,17 @@ func (w *Watcher) addWatch(dir string) error {
 		// there is nothing safe to register against.
 		return nil
 	}
-	watch, err := unix.InotifyAddWatch(w.fd, dir,
-		unix.IN_CREATE|unix.IN_DELETE|
+	folder, err := vfs.OpenFile("/", dir, unix.O_PATH|unix.O_DIRECTORY)
+	if err != nil {
+		return fmt.Errorf("failed to add watch for %s: %w", dir, err)
+	}
+	defer folder.Close()
+	opened, ok := vfs.FolderPath(int(folder.Fd()))
+	if !ok {
+		opened = dir // without /proc
+	}
+	watch, err := unix.InotifyAddWatch(w.fd, opened,
+		unix.IN_ONLYDIR|unix.IN_CREATE|unix.IN_DELETE|
 			unix.IN_MODIFY|unix.IN_MOVED_FROM|
 			unix.IN_MOVED_TO)
 	if err != nil {
@@ -80,13 +98,19 @@ func (w *Watcher) watchDir(path string) error {
 		return w.addWatch(path)
 	}
 	return filepath.Walk(path, func(walkPath string, fi os.FileInfo, err error) error {
-		if err != nil {
-			return err
+		if err == nil && (fi.IsDir() || walkPath == path) {
+			err = w.addWatch(walkPath)
 		}
-		if !fi.IsDir() {
+		// A folder below path that the user may not read, or that has just gone or
+		// been replaced, is left out and does not end the watch of all the others.
+		if walkPath != path && (errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) ||
+			errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR)) {
+			if fi != nil && fi.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
-		return w.addWatch(walkPath)
+		return err
 	})
 }
 

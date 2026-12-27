@@ -11,9 +11,10 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/ahmetozer/gosamba/internal/config"
 	"github.com/ahmetozer/gosamba/internal/discovery"
@@ -133,6 +134,7 @@ func run(args []string) error {
 		// across connections: durable-handle reclaim after a TCP reconnect will
 		// not work under --per-user-privdrop.
 		opts.Durable = parent.NewDurableTable()
+		defer opts.Durable.Close()
 		opts.DurableTimeout = cfg.Server.DurableTimeout
 		// Likewise the session index: one worker process serves exactly one
 		// connection, so "server-scoped" and "connection-scoped" are the same
@@ -155,20 +157,36 @@ func run(args []string) error {
 	)
 
 	// Gating: decide whether to serve via per-connection re-exec workers (so
-	// each connection can drop to the authenticated user's uid) or in-process
-	// exactly as before. The default path is byte-for-byte unchanged.
+	// each connection can drop to the authenticated user's uid) or in-process.
 	usePrivdrop := parent.ShouldUsePrivdropWorker(cfg.Server.PerUserPrivdrop, os.Geteuid(), cfg.Users)
 	if usePrivdrop && os.Geteuid() != 0 {
 		log.Warn("per-user privilege drop requested but not running as root; serving without privilege drop")
 		usePrivdrop = false
 	}
 	if usePrivdrop {
-		log.Warn("durable handle reclaim is disabled under --per-user-privdrop (each connection runs in its own worker process); clients will re-open handles after reconnect")
+		cause, instead := "per_user_privdrop", "do without per_user_privdrop"
+		if runtime.GOOS != "linux" {
+			cause = "system_user or per_user_privdrop"
+			instead = "run gosamba as the account that owns the files instead of root, without these two settings"
+		}
+		timeMachine := "Do not use this for Time Machine"
+		if names := timeMachineShares(cfg.Shares); len(names) > 0 {
+			timeMachine = fmt.Sprintf("Do not use this for Time Machine, as is set for share %s", strings.Join(names, ", "))
+		}
+		log.Warn(cause + " makes each connection run in its own process: " +
+			"open files do not survive a reconnect, and clients do not see each other's exclusive opens. " +
+			timeMachine + ": " + instead)
+	} else if err := parent.CheckIdentities(baseOpts, log); err != nil {
+		return err
 	}
 
 	ln, err := net.Listen("tcp", cfg.Server.Listen)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.Server.Listen, err)
+	}
+	// Not with a process per connection: each of them has to measure for itself.
+	if !usePrivdrop {
+		parent.MeasureShares(cfg.Shares)
 	}
 	log.Info("listening", "addr", ln.Addr().String(), "per_user_privdrop", usePrivdrop)
 
@@ -206,9 +224,7 @@ func run(args []string) error {
 	// One server-scoped durable-handle table, shared across every connection so
 	// durable opens survive a dropped TCP connection and can be reclaimed.
 	durable := parent.NewDurableTable()
-	// Sweep expired durable entries every 30 s so abandoned handles don't leak
-	// fds indefinitely. The sweeper stops when the server context is cancelled.
-	durable.StartSweeper(ctx, 30*time.Second)
+	defer durable.Close()
 
 	// One server-scoped session index, shared the same way. It is what lets a
 	// client whose own side broke reconnect on a NEW TCP connection, name its
@@ -235,6 +251,16 @@ func run(args []string) error {
 	}
 	log.Info("gosamba stopped")
 	return nil
+}
+
+// timeMachineShares returns the quoted names of the shares for Time Machine.
+func timeMachineShares(shares []config.ShareConfig) (names []string) {
+	for _, s := range shares {
+		if s.TimeMachine {
+			names = append(names, strconv.Quote(s.Name))
+		}
+	}
+	return names
 }
 
 func hasPlaintextPasswordFlag(args []string) bool {

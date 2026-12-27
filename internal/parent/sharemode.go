@@ -1,7 +1,9 @@
 package parent
 
 import (
+	"os"
 	"sync"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -199,11 +201,10 @@ func shareKeyForFd(fd int) (fileKey, bool) {
 	return fileKey{dev: uint64(st.Dev), ino: st.Ino}, true
 }
 
-// shareKeyForPath returns the (device, inode) identity of path without
-// following a final symlink, for the pre-open check.
-func shareKeyForPath(path string) (fileKey, bool) {
-	var st unix.Stat_t
-	if err := unix.Lstat(path, &st); err != nil {
+// shareKeyForInfo is shareKeyForFd for a file that was looked at but not opened.
+func shareKeyForInfo(info os.FileInfo) (fileKey, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
 		return fileKey{}, false
 	}
 	return fileKey{dev: uint64(st.Dev), ino: st.Ino}, true
@@ -219,7 +220,7 @@ func shareKeyForPath(path string) (fileKey, bool) {
 //     this check exists for (SQLite side files, Office lock files) is a
 //     directory. Honouring a directory deny mode would risk serialising
 //     ordinary browsing, which is a far more visible breakage than the bug.
-//   - Named streams. These are synthetic in-memory buffers backed by an xattr
+//   - Named streams. These are kept in an xattr
 //     on the base file (see stream.go); they have no descriptor of their own,
 //     so they would have to be keyed by the BASE file's inode. macOS opens
 //     com.apple.metadata / AFP_AfpInfo / resource-fork streams on almost every
@@ -336,34 +337,6 @@ func (t *shareModeTable) release(o *Open) {
 	// This file just gave up a reservation, so a CREATE parked on it may now
 	// get in. Waking under the lock is safe: wakeLocked only closes channels.
 	t.wakeLocked(key)
-}
-
-// transfer moves a reservation from one *Open to another without ever giving up
-// the slot. A durable-handle reclaim (DH2C/DHnC) builds a fresh Open around the
-// same file and the same granted access, so the reservation must follow it
-// rather than be released and re-acquired: release-then-acquire opens a window
-// in which another client could take a conflicting mode, and would also let the
-// reclaim fail for a reason the client cannot act on.
-func (t *shareModeTable) transfer(from, to *Open) {
-	if from == nil || to == nil || from == to {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	key, ok := t.owners[from]
-	if !ok {
-		return
-	}
-	delete(t.owners, from)
-	ents := t.byFile[key]
-	for i := range ents {
-		if ents[i].owner == from {
-			ents[i].owner = to
-			break
-		}
-	}
-	t.owners[to] = key
-	t.byFile[key] = ents
 }
 
 // store writes back a file's entry list, dropping the map slot entirely when it

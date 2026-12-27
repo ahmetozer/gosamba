@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ahmetozer/gosamba/internal/smb2"
 )
@@ -280,5 +281,153 @@ func TestFix_DH2CWithoutLeaseContextGetsNoContexts(t *testing.T) {
 
 	if tags := contextTags(rctxs); len(tags) != 0 {
 		t.Fatalf("DH2C without RqLs answered with contexts %v, want none", tags)
+	}
+}
+
+// --- a reconnect continues the original open --------------------------------
+
+// durableLockedOpen opens name on c with a durable handle that denies all
+// sharing, and locks its first 128 bytes.
+func durableLockedOpen(t *testing.T, c *idxConn, sess *Session, tree *Tree, name string) *Open {
+	t.Helper()
+	var dh2q [32]byte
+	dh2q[16] = 0x9E // the CreateGuid buildDH2C names
+	open := c.create(t, sess, tree, name, smb2.AccessGenericRead|smb2.AccessGenericWrite, 0,
+		smb2.EncodeCreateContexts([]smb2.CreateContext{{Name: tagDH2Q, Data: dh2q[:]}}))
+	if !open.IsDurable {
+		t.Fatal("the durable handle was not granted")
+	}
+	if err := sharedLockManager.applyLock(open, 0, 128, lockExclusive); err != nil {
+		t.Fatal(err)
+	}
+	return open
+}
+
+// reclaim reconnects to the handle fileID on c and reports the status.
+func (c *idxConn) reclaim(t *testing.T, sess *Session, tree *Tree, name string, fileID [16]byte) smb2.Status {
+	t.Helper()
+	body := buildCreateBodyShare(name, smb2.CreateDispositionOpen, 0,
+		smb2.AccessGenericRead|smb2.AccessGenericWrite, 0,
+		smb2.EncodeCreateContexts([]smb2.CreateContext{buildDH2C(fileID)}))
+	var buf bytes.Buffer
+	if !c.hs.disp.handleCreate(&buf, smb2.Header{Command: smb2.CommandCreate,
+		SessionID: sess.ID, TreeID: tree.ID}, body, sess) {
+		t.Fatal("reconnect CREATE returned false")
+	}
+	return frameStatus(t, &buf)
+}
+
+// TestFix_ReconnectKeepsTheOriginalOpen proves a reconnect hands back the open
+// the client had. The server used to close it and open the path again: the
+// byte-range locks were gone, and if another file had taken the name in the
+// meantime the client went on writing into that one.
+func TestFix_ReconnectKeepsTheOriginalOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(f *idxFixture, c *idxConn, sess *Session)
+	}{
+		{"then logoff", func(f *idxFixture, c *idxConn, sess *Session) {
+			c.hs.disp.handleLogoff(&bytes.Buffer{}, smb2.Header{Command: smb2.CommandLogoff}, sess)
+		}},
+		{"then the client stays away", func(f *idxFixture, c *idxConn, sess *Session) {
+			releaseConnOpens(c.hs.h.Sessions, f.dur)
+			f.dur.Expire(time.Now().Add(time.Hour))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newIdxFixture(t)
+			path, moved := filepath.Join(f.dir, "band"), filepath.Join(f.dir, "moved")
+			connA := f.connect(t)
+			sess, tree := connA.auth(t, 1, "alice", "test123", 0)
+			open := durableLockedOpen(t, connA, sess, tree, "band")
+			key := lockKeyOf(t, open)
+
+			// The connection drops, and another file takes the name.
+			releaseConnOpens(connA.hs.h.Sessions, f.dur)
+			if err := os.Rename(path, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("theirs"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			connB := f.connect(t)
+			sess, tree = connB.auth(t, 1, "alice", "test123", 0)
+			if got := connB.reclaim(t, sess, tree, "band", open.FileID); got != smb2.StatusSuccess {
+				t.Fatalf("reconnect = 0x%08X, want SUCCESS", uint32(got))
+			}
+			back := sess.GetOpen(open.FileID)
+			if _, err := back.File.WriteAt([]byte("mine"), 0); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := os.ReadFile(path); string(got) != "theirs" {
+				t.Errorf("the client wrote into the file that took the name: %q", got)
+			}
+
+			// Another client still finds the range locked and the file closed
+			// to it.
+			other, err := os.OpenFile(moved, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			otherOpen := &Open{Path: moved, File: other}
+			if err := sharedLockManager.applyLock(otherOpen, 0, 1, lockExclusive); err == nil {
+				t.Error("another client could lock the range")
+			}
+			if sharedShareModes.check(key, smb2.AccessGenericRead, shareAccessRead) {
+				t.Error("another client could open the file")
+			}
+
+			// However the handle ends, nothing of it may stay behind.
+			tc.end(f, connB, sess)
+			if back.File != nil && !fdClosed(back) {
+				t.Error("the descriptor was not closed")
+			}
+			if n := lockRangesOwnedBy(key, back); n != 0 {
+				t.Errorf("%d lock(s) still recorded", n)
+			}
+			if err := sharedLockManager.applyLock(otherOpen, 0, 1, lockExclusive); err != nil {
+				t.Errorf("the range is still locked: %v", err)
+			}
+			sharedLockManager.releaseAll(otherOpen)
+			if shareModeHeld(back) || f.dur.len() != 0 {
+				t.Error("the share-mode reservation or the durable entry was not released")
+			}
+		})
+	}
+}
+
+// buildDH2Q asks for a durable handle with the CreateGuid buildDH2C reclaims.
+func buildDH2Q(timeout time.Duration) smb2.CreateContext {
+	data := make([]byte, 32)
+	binary.LittleEndian.PutUint32(data, uint32(timeout/time.Millisecond))
+	data[16] = 0x9E
+	return smb2.CreateContext{Name: tagDH2Q, Data: data}
+}
+
+// TestFix_ReconnectKeepsTheGrantedTimeout: after a reconnect the handle waited
+// for the server's default, not for the time the client was told.
+func TestFix_ReconnectKeepsTheGrantedTimeout(t *testing.T) {
+	f := newIdxFixture(t)
+	c := f.connect(t) // with a default of one minute
+	sess, tree := c.auth(t, 1, "alice", "test123", 0)
+	const asked = 20 * time.Second
+	o := c.createWith(t, sess, tree, "f", smb2.CreateDispositionCreate, 0, buildDH2Q(asked))
+
+	for range 2 {
+		releaseConnOpens(c.hs.h.Sessions, f.dur)
+		c = f.connect(t)
+		sess, tree = c.auth(t, 1, "alice", "test123", 0)
+		if st := c.reclaim(t, sess, tree, "f", o.FileID); st != smb2.StatusSuccess {
+			t.Fatalf("reconnect = %#x", uint32(st))
+		}
+	}
+	f.dur.mu.Lock()
+	defer f.dur.mu.Unlock()
+	for _, e := range f.dur.entries {
+		if e.timeout != asked {
+			t.Errorf("the handle waits %v after a reconnect, want %v", e.timeout, asked)
+		}
 	}
 }

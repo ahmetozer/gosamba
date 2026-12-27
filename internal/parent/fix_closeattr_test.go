@@ -192,7 +192,7 @@ func TestClose_PostQueryAttribNotEchoedAfterDeleteOnClose(t *testing.T) {
 	}
 	d, sess, tree := newTestDispatcher(t, shareDir)
 
-	r := closeOpenWithFlags(t, d, sess, &Open{Path: victim, Tree: tree, DeleteOnClose: true}, smb2.CloseFlagPostQueryAttrib)
+	r := closeOpenWithFlags(t, d, sess, named(&Open{Path: victim, Tree: tree, DeleteOnClose: true}), smb2.CloseFlagPostQueryAttrib)
 
 	if r.Flags&smb2.CloseFlagPostQueryAttrib != 0 {
 		t.Fatalf("POSTQUERY_ATTRIB echoed for a deleted file: %+v", r)
@@ -204,7 +204,7 @@ func TestClose_PostQueryAttribNotEchoedAfterDeleteOnClose(t *testing.T) {
 }
 
 // TestClose_PostQueryAttribEchoedForStream proves the alternate-data-stream
-// path echoes too: it reports the exact buffer length and freshly synthesized
+// path echoes too: it reports the exact length and freshly synthesized
 // (non-zero) times, so the block is usable.
 func TestClose_PostQueryAttribEchoedForStream(t *testing.T) {
 	shareDir := t.TempDir()
@@ -212,19 +212,12 @@ func TestClose_PostQueryAttribEchoedForStream(t *testing.T) {
 	if err := os.WriteFile(base, []byte("body"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeStreamXattr(base, "com.apple.metadata", []byte("0123456789")); err != nil {
+		t.Skipf("writeStreamXattr: %v", err)
+	}
 	d, sess, tree := newTestDispatcher(t, shareDir)
 
-	// streamSynthetic without streamWritten: a buffer we fabricated and the
-	// client only read, so CLOSE does not touch the filesystem and the test
-	// does not depend on xattr support.
-	open := &Open{
-		Path:            base,
-		Tree:            tree,
-		IsStream:        true,
-		StreamName:      "com.apple.metadata",
-		streamBuf:       []byte("0123456789"),
-		streamSynthetic: true,
-	}
+	open := &Open{Path: base, Tree: tree, IsStream: true, StreamName: "com.apple.metadata"}
 	r := closeOpenWithFlags(t, d, sess, open, smb2.CloseFlagPostQueryAttrib)
 
 	if r.Flags&smb2.CloseFlagPostQueryAttrib == 0 {

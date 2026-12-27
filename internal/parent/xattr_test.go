@@ -66,7 +66,7 @@ func TestXattr_StreamRoundTrip(t *testing.T) {
 	}
 
 	// listStreams enumerates it with correct size.
-	streams, err := listStreams(path)
+	streams, err := listStreams(fileRef{path: path})
 	if err != nil {
 		t.Fatalf("listStreams: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestXattr_EARoundTrip(t *testing.T) {
 		t.Skip("filesystem does not support user xattrs")
 	}
 
-	if err := setEA(path, "DOSATTRIB", []byte("hello")); err != nil {
+	if err := setEA(fileRef{path: path}, "DOSATTRIB", []byte("hello")); err != nil {
 		t.Fatalf("setEA: %v", err)
 	}
 	// Also drop an ADS stream — listEAs must NOT include it.
@@ -133,7 +133,7 @@ func TestXattr_EARoundTrip(t *testing.T) {
 		t.Fatalf("on-disk EA = %q, want hello", raw[:n])
 	}
 
-	eas, err := listEAs(path)
+	eas, err := listEAs(fileRef{path: path})
 	if err != nil {
 		t.Fatalf("listEAs: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestStream_PersistAcrossHandles(t *testing.T) {
 	// --- Handle 1: CREATE stream, WRITE bytes, CLOSE ---
 	// OPEN_IF, not the zero value: zero is FILE_SUPERSEDE, which truncates the
 	// stream on open — this test is about content persisting across handles.
-	createReq := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}
+	createReq := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}
 	hdr := smb2.Header{Command: smb2.CommandCreate}
 	d.handleCreateNamedStream(rw, hdr, sess, tree, createReq, "doc.txt", "mystream")
 	open := sess.GetOpen(d.LastCreatedFileID)
@@ -221,8 +221,8 @@ func TestStream_PersistAcrossHandles(t *testing.T) {
 	if open2 == nil {
 		t.Fatal("second stream open not registered")
 	}
-	if !bytes.Equal(open2.streamBuf, payload) {
-		t.Fatalf("reopened streamBuf = %q, want %q", open2.streamBuf, payload)
+	if got := readAll(t, d, sess, open2.FileID, 100); !bytes.Equal(got, payload) {
+		t.Fatalf("reopened stream = %q, want %q", got, payload)
 	}
 }
 
@@ -242,7 +242,7 @@ func TestStream_DeleteOnClose(t *testing.T) {
 
 	d, sess, tree := newTestDispatcher(t, shareDir)
 	rw := discardRW{}
-	d.handleCreateNamedStream(rw, smb2.Header{Command: smb2.CommandCreate}, sess, tree, smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}, "doc.txt", "gone")
+	d.handleCreateNamedStream(rw, smb2.Header{Command: smb2.CommandCreate}, sess, tree, smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}, "doc.txt", "gone")
 	open := sess.GetOpen(d.LastCreatedFileID)
 	open.DeleteOnClose = true
 	d.handleClose(rw, smb2.Header{Command: smb2.CommandClose}, buildCloseBody(open.FileID), sess)
@@ -292,7 +292,7 @@ func TestEA_SetInfoPersists(t *testing.T) {
 	}
 
 	// QUERY_INFO returns them; decode and verify both present.
-	info := openFileInfo(open)
+	info, _ := openFileInfo(open)
 	out, ok := encodeFileInfo(smb2.FileFullEaInformation, info, open)
 	if !ok {
 		t.Fatal("encodeFileInfo FullEa not ok")
@@ -392,4 +392,34 @@ func buildSetInfoBody(infoType, infoClass uint8, fileID [16]byte, buf []byte) []
 	copy(body[16:32], fileID[:])
 	copy(body[32:], buf)
 	return body
+}
+
+func TestAppleStreams(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := func(buf int, fork, info bool) {
+		t.Helper()
+		if gotFork, gotInfo := appleStreams(path, make([]byte, buf)); gotFork != fork || gotInfo != info {
+			t.Errorf("resource fork %v, Finder Info %v; want %v, %v", gotFork, gotInfo, fork, info)
+		}
+	}
+	want(1024, false, false)
+	add := func(stream string) {
+		t.Helper()
+		if err := writeStreamXattr(path, stream, []byte("x")); err != nil {
+			t.Skipf("no extended attributes here: %v", err)
+		}
+	}
+	add("com.apple.provenance")
+	add(rforkStreamName + "2") // only the exact name counts
+	want(1024, false, false)
+	add(rforkStreamName)
+	want(1024, true, false)
+	add(afpInfoStreamName)
+	want(1024, true, true)
+	want(8, true, true) // too small for the names: unknown
+	path += "-missing"
+	want(1024, true, true)
 }

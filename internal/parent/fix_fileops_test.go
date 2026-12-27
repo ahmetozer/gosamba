@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -414,7 +416,7 @@ func TestFileOps_DeleteOnCloseFailureIsReported(t *testing.T) {
 	}
 	d, sess, tree := newTestDispatcher(t, shareDir)
 
-	open := &Open{Path: sub, IsDir: true, Tree: tree, DeleteOnClose: true}
+	open := named(&Open{Path: sub, IsDir: true, Tree: tree, DeleteOnClose: true})
 	if _, err := rand.Read(open.FileID[:]); err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +464,7 @@ func TestFileOps_DeleteOnCloseSucceeds(t *testing.T) {
 	}
 	d, sess, tree := newTestDispatcher(t, shareDir)
 
-	open := &Open{Path: victim, Tree: tree, DeleteOnClose: true}
+	open := named(&Open{Path: victim, Tree: tree, DeleteOnClose: true})
 	if _, err := rand.Read(open.FileID[:]); err != nil {
 		t.Fatal(err)
 	}
@@ -480,6 +482,44 @@ func TestFileOps_DeleteOnCloseSucceeds(t *testing.T) {
 
 // --- finding 6: statusFromErr collapsed every errno to INTERNAL_ERROR -----
 
+// TestFileOps_FlushFailureIsReported proves a failed sync reaches the client. It
+// used to be dropped, and a client told SUCCESS believes its data is on disk.
+// A pipe stands in for the failing disk: it cannot be synced.
+func TestFileOps_FlushFailureIsReported(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	good, err := os.Create(filepath.Join(t.TempDir(), "good.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer good.Close()
+
+	d := &Dispatcher{Sessions: NewSessionTable(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	sess := &Session{}
+	flush := func(id byte, f *os.File) smb2.Status {
+		o := &Open{FileID: [16]byte{id}, Path: f.Name(), File: f}
+		sess.AddOpen(o)
+		body := make([]byte, 24)
+		binary.LittleEndian.PutUint16(body, 24)
+		copy(body[8:], o.FileID[:])
+		var buf bytes.Buffer
+		if !d.handleFlush(&buf, smb2.Header{Command: smb2.CommandFlush}, body, sess) {
+			t.Fatal("handleFlush returned false")
+		}
+		return frameStatus(t, &buf)
+	}
+	if got := flush(1, good); got != smb2.StatusSuccess {
+		t.Errorf("FLUSH = 0x%08X, want SUCCESS", uint32(got))
+	}
+	if got := flush(2, w); got == smb2.StatusSuccess {
+		t.Error("FLUSH reported SUCCESS although the sync failed")
+	}
+}
+
 // TestFileOps_StatusFromErrno proves the errno→NTSTATUS mapping. A full disk
 // reported as STATUS_INTERNAL_ERROR makes clients retry forever instead of
 // telling the user what happened.
@@ -491,6 +531,7 @@ func TestFileOps_StatusFromErrno(t *testing.T) {
 		{syscall.ENOSPC, smb2.StatusDiskFull},
 		{syscall.EDQUOT, smb2.StatusDiskFull},
 		{syscall.EFBIG, smb2.StatusDiskFull},
+		{syscall.E2BIG, smb2.StatusDiskFull},
 		{syscall.ENOTEMPTY, smb2.StatusDirectoryNotEmpty},
 		{syscall.EISDIR, smb2.StatusFileIsADirectory},
 		{syscall.ENOTDIR, smb2.StatusNotADirectory},
@@ -531,24 +572,20 @@ func (errNoErrno) Error() string { return "something went wrong" }
 // treat a stale copy as up to date indefinitely.
 func TestFileOps_SetInfoBasicReportsChtimesFailure(t *testing.T) {
 	shareDir := t.TempDir()
-	p := filepath.Join(shareDir, "f.txt")
-	if err := os.WriteFile(p, []byte("body"), 0644); err != nil {
+	p := filepath.Join(shareDir, "dir")
+	if err := os.Mkdir(p, 0755); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.OpenFile(p, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
 
 	d, sess, tree := newTestDispatcher(t, shareDir)
-	open := &Open{Path: p, File: f, Tree: tree, GrantedAccess: 0x001F01FF}
+	open := &Open{Path: p, IsDir: true, Tree: tree, GrantedAccess: 0x001F01FF}
 	if _, err := rand.Read(open.FileID[:]); err != nil {
 		t.Fatal(err)
 	}
 	sess.AddOpen(open)
 
-	// The path disappears under the handle; setting times can no longer work.
+	// The directory disappears under the handle, which has no descriptor to
+	// keep it, so setting times can no longer work.
 	if err := os.Remove(p); err != nil {
 		t.Fatal(err)
 	}
@@ -690,8 +727,8 @@ func TestFileOps_StreamAFPInfoAlwaysOpenable(t *testing.T) {
 }
 
 // TestFileOps_StreamEndOfFileCapped proves SET_INFO FileEndOfFileInformation
-// on a stream honours the same 64 MiB cap the stream WRITE path applies. The
-// size is client-chosen and drives a make() on an in-memory buffer, so an
+// on a stream honours the same cap the stream WRITE path applies. The
+// size is client-chosen and drives a make(), so an
 // unbounded value is an allocation bomb.
 func TestFileOps_StreamEndOfFileCapped(t *testing.T) {
 	shareDir := t.TempDir()
@@ -701,7 +738,7 @@ func TestFileOps_StreamEndOfFileCapped(t *testing.T) {
 	}
 	d, sess, tree := newTestDispatcher(t, shareDir)
 
-	open := &Open{Path: base, Tree: tree, IsStream: true, StreamName: "s", GrantedAccess: 0x001F01FF}
+	open := &Open{Path: base, Tree: tree, IsStream: true, StreamName: "s", GrantedAccess: 0x001F01FF, access: accessFileAllAccess}
 	if _, err := rand.Read(open.FileID[:]); err != nil {
 		t.Fatal(err)
 	}
@@ -716,8 +753,8 @@ func TestFileOps_StreamEndOfFileCapped(t *testing.T) {
 		if got := frameStatus(t, &buf); got != smb2.StatusDiskFull {
 			t.Fatalf("stream EOF %d status = %#x, want DISK_FULL", size, uint32(got))
 		}
-		if len(open.streamBuf) != 0 {
-			t.Fatalf("stream buffer grew to %d bytes for a rejected EOF of %d", len(open.streamBuf), size)
+		if n, err := open.streamSize(); n != 0 || err != nil {
+			t.Fatalf("stream has %d bytes (%v) after a rejected EOF of %d", n, err, size)
 		}
 	}
 
@@ -730,16 +767,15 @@ func TestFileOps_StreamEndOfFileCapped(t *testing.T) {
 	if got := frameStatus(t, &buf); got != smb2.StatusSuccess {
 		t.Fatalf("in-cap stream EOF status = %#x, want SUCCESS", uint32(got))
 	}
-	if len(open.streamBuf) != 1024 {
-		t.Fatalf("stream buffer = %d bytes, want 1024", len(open.streamBuf))
+	if n, err := open.streamSize(); n != 1024 || err != nil {
+		t.Fatalf("stream has %d bytes (%v), want 1024", n, err)
 	}
 }
 
-// TestFileOps_StreamFlushFailureIsReported proves a failed setxattr at CLOSE
-// is surfaced. It is the only point at which stream bytes reach disk, so
-// swallowing the error loses everything the client wrote while CLOSE still
-// claims SUCCESS.
-func TestFileOps_StreamFlushFailureIsReported(t *testing.T) {
+// TestFileOps_StreamWriteFailureIsReported proves that a WRITE which cannot be
+// stored fails. It is the only point at which stream bytes reach disk, so
+// swallowing the error loses what the client wrote.
+func TestFileOps_StreamWriteFailureIsReported(t *testing.T) {
 	shareDir := t.TempDir()
 	base := filepath.Join(shareDir, "doc.txt")
 	if err := os.WriteFile(base, []byte("body"), 0644); err != nil {
@@ -752,7 +788,7 @@ func TestFileOps_StreamFlushFailureIsReported(t *testing.T) {
 
 	var buf bytes.Buffer
 	d.handleCreateNamedStream(&buf, smb2.Header{Command: smb2.CommandCreate}, sess, tree,
-		smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}, "doc.txt", "s")
+		smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}, "doc.txt", "s")
 	if got := frameStatus(t, &buf); got != smb2.StatusSuccess {
 		t.Fatalf("stream CREATE = %#x, want SUCCESS", uint32(got))
 	}
@@ -760,20 +796,14 @@ func TestFileOps_StreamFlushFailureIsReported(t *testing.T) {
 	if open == nil {
 		t.Fatal("stream open not registered")
 	}
-	buf.Reset()
-	d.handleWrite(&buf, smb2.Header{Command: smb2.CommandWrite},
-		buildWriteBody(open.FileID, 0, []byte("payload")), sess)
-
-	// The base file vanishes before CLOSE, so the flush cannot land.
 	if err := os.Remove(base); err != nil {
 		t.Fatal(err)
 	}
 	buf.Reset()
-	d.handleClose(&buf, smb2.Header{Command: smb2.CommandClose}, buildCloseBody(open.FileID), sess)
-	if got := frameStatus(t, &buf); got == smb2.StatusSuccess {
-		t.Fatal("CLOSE reported SUCCESS after the stream flush failed; the client's data was lost silently")
-	} else if got != smb2.StatusObjectNameNotFound {
-		t.Fatalf("CLOSE status = %#x, want OBJECT_NAME_NOT_FOUND", uint32(got))
+	d.handleWrite(&buf, smb2.Header{Command: smb2.CommandWrite},
+		buildWriteBody(open.FileID, 0, []byte("payload")), sess)
+	if got := frameStatus(t, &buf); got != smb2.StatusObjectNameNotFound {
+		t.Fatalf("WRITE status = %#x, want OBJECT_NAME_NOT_FOUND", uint32(got))
 	}
 }
 
@@ -827,7 +857,7 @@ func TestFileOps_SetInfoEndOfFileUsesDescriptor(t *testing.T) {
 	defer f.Close()
 
 	d, sess, tree := newTestDispatcher(t, shareDir)
-	open := &Open{Path: p, File: f, Tree: tree, GrantedAccess: 0x001F01FF}
+	open := &Open{Path: p, File: f, Tree: tree, GrantedAccess: 0x001F01FF, access: accessFileAllAccess}
 	if _, err := rand.Read(open.FileID[:]); err != nil {
 		t.Fatal(err)
 	}

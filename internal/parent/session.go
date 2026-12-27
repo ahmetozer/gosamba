@@ -8,34 +8,44 @@ import (
 	"log/slog"
 	"os"
 	osuser "os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/ahmetozer/gosamba/internal/config"
+	"github.com/ahmetozer/gosamba/internal/identity"
 	"github.com/ahmetozer/gosamba/internal/ntlm"
 	"github.com/ahmetozer/gosamba/internal/smb2"
 	"github.com/ahmetozer/gosamba/internal/smb3"
 	"github.com/ahmetozer/gosamba/internal/transport"
+	"github.com/ahmetozer/gosamba/internal/vfs"
 )
 
 // Tree is one TREE_CONNECT'd share within a Session.
 type Tree struct {
 	ID    uint32
-	Share config.ShareConfig
+	Share config.ShareConfig // Path is the real one, without symlinks
+	label string             // the volume's name, from the path as configured
+	usage *usageMeter        // nil without a limit on the share's size
+	runAs *identity.Identity // the session's; see Open.asUser
 }
 
 // Open is a single open file/dir handle within a Session.
 type Open struct {
 	FileID        [16]byte
-	Path          string // OS-absolute path (the base file, even for streams)
+	Path          string // OS-absolute path (the base file, even for streams); see path()
 	IsDir         bool
 	IsPipe        bool     // virtual handle on IPC$ (srvsvc, lsarpc, etc.)
 	PipeName      string   // e.g. "srvsvc" — set on IPC$ pipe opens
 	File          *os.File // nil for dirs and streams
 	Tree          *Tree
 	DeleteOnClose bool
+	usage         *fileUsage // nil unless the share has a size limit and the client may write
 
 	// LinkPath is the in-share symlink this CREATE traversed to reach Path,
 	// and is EMPTY on every handle that did not traverse one.
@@ -43,12 +53,11 @@ type Open struct {
 	// It exists because the two halves of a handle refer to different objects
 	// once a symlink is involved. Path is the link's TARGET — that is what the
 	// descriptor is open on, what READ and WRITE move bytes through, what
-	// QUERY_INFO reports, what the share-mode and byte-range-lock tables are
-	// keyed by, and what a durable reclaim re-opens. Making it the target is
-	// what made an in-share symlink openable at all (see handleCreate), and it
-	// is deliberate: a handle whose metadata described the link while its data
-	// came from the target would report a size that does not match what READ
-	// returns.
+	// QUERY_INFO reports, and what the share-mode and byte-range-lock tables are
+	// keyed by. Making it the target is what made an in-share symlink openable
+	// at all (see handleCreate), and it is deliberate: a handle whose metadata
+	// described the link while its data came from the target would report a size
+	// that does not match what READ returns.
 	//
 	// But the handle's NAME is still the link. DELETE_ON_CLOSE and
 	// FileRenameInformation are namespace operations, and running them against
@@ -56,34 +65,36 @@ type Open struct {
 	// renaming one rename the target. POSIX draws the line in exactly this
 	// place: open(2) follows the final symlink, unlink(2) and rename(2) do not.
 	//
-	// Only namePath() reads this field, and only those two operations call
-	// namePath(), so an empty LinkPath leaves every pre-existing code path
-	// working off Path exactly as before.
+	// Whether it is empty never changes. The path does; see path().
 	LinkPath string
+
+	// nameInfo and nameBirth describe what the name led to when CREATE opened
+	// it, for a handle whose descriptor cannot tell: a directory, a stream or a
+	// file reached through a symlink. nameInfo is nil for every other handle.
+	// A filesystem may give a new object the inode number of one just deleted, so
+	// the birth time is compared too; it is zero where there is none. On macOS it
+	// can have moved back since. See lockName and checkName.
+	nameInfo  os.FileInfo
+	nameBirth time.Time
 
 	// IsStream marks an ephemeral named-alternate-data-stream handle. macOS
 	// uses NTFS stream syntax (foo.txt:com.apple.metadata:_kMDItemUserTags:$DATA)
 	// to write extended attributes. Rather than persist a separate file per
 	// xattr (which would litter the share with literal `:`-named files), we
-	// accept reads/writes on a synthetic in-memory buffer and discard on
-	// close — matching the existing "silently accept EA writes" pattern.
+	// keep the contents in an extended attribute of the file; see stream.go.
 	IsStream   bool
 	StreamName string
-	streamBuf  []byte
-	// streamWritten is set once the client WRITEs to this stream handle.
-	// streamSynthetic marks a buffer we fabricated (e.g. an empty AFP_AfpInfo
-	// blob) rather than loaded from disk; such a buffer is only flushed back to
-	// an xattr if the client actually wrote to it, so a mere read doesn't
-	// litter the file with a zeroed metadata stream.
-	streamWritten   bool
-	streamSynthetic bool
 
 	// GrantedAccess is the access mask the CREATE actually granted on this
 	// handle. Reported back via FileAccessInformation / FileAllInformation —
 	// macOS reads this to decide whether to even attempt READ/WRITE/QUERY_DIR
-	// on the handle. See durableWriteAccess for the bits that oblige the
-	// server to keep a writable descriptor behind the handle.
+	// on the handle.
 	GrantedAccess uint32
+
+	// access is what the client asked for in CREATE. GrantedAccess is no help to
+	// decide what the handle may do, because it always reports the maximum. Set
+	// once, so READ and WRITE may read it under the shared lock.
+	access uint32
 
 	// Durable handle bookkeeping. When IsDurable is set, this Open is
 	// registered in the connection's DurableTable under
@@ -92,27 +103,33 @@ type Open struct {
 	IsDurable         bool
 	DurableClientGuid [16]byte
 	DurableCreateGuid [16]byte
+	DurableTimeout    time.Duration // as granted to the client
 
 	// pipeOut buffers a queued DCE/RPC response that the next READ/IOCTL will
 	// drain. Filled by handleWrite (transactional write+read pattern is used by
 	// some clients).
 	pipeOut []byte
 
-	// Directory enumeration state (for repeated QUERY_DIRECTORY calls).
+	// Directory enumeration state (for repeated QUERY_DIRECTORY calls). dirFolder
+	// is the open directory while one of them runs, and nil otherwise.
 	dirEntries []os.DirEntry
+	dirFolder  *os.File
 	dirSent    int
 	dirRestart bool
 
 	// mu serializes the messages of concurrent frames that name this handle.
 	//
 	// Several of the fields above are mutable per-handle state with no lock of
-	// their own: the enumeration cursor, a named stream's buffer, a pipe's
-	// queued DCE/RPC response. They were safe only because a connection served
+	// their own: the enumeration cursor, a pipe's queued
+	// DCE/RPC response. They were safe only because a connection served
 	// one request at a time. The dispatcher now takes this lock around every
 	// message that carries a FileID (see lockOpenForMessage), shared for
 	// READ/WRITE on an ordinary file — which pread/pwrite and touch nothing
-	// here — and exclusive for everything else.
+	// here — and exclusive for everything else. FLUSH holds it shared while the
+	// disk works, see lockOpenForFlush.
 	mu sync.RWMutex
+	// flushMu lets one FLUSH at a time run on the handle. It is taken before mu.
+	flushMu sync.Mutex
 }
 
 // namePath returns the path that NAMES this handle in the share's directory
@@ -129,20 +146,74 @@ type Open struct {
 // and the overwhelming majority after it — LinkPath is empty and this is just
 // Path.
 func (o *Open) namePath() string {
+	openNames.RLock()
+	defer openNames.RUnlock()
 	if o.LinkPath != "" {
 		return o.LinkPath
 	}
 	return o.Path
 }
 
-// durableWriteAccess is the set of GrantedAccess bits that promise the client
-// it may modify the file through this handle. A handle carrying any of them
-// must sit on a writable descriptor: the client trusts the granted mask and
-// issues WRITE / SET_INFO without re-checking, so a read-only descriptor behind
-// such a mask surfaces as a failure mid-transfer rather than at open time.
-// It is the same set of bits handleCreate treats as "wants write".
-const durableWriteAccess = smb2.AccessFileWriteData | smb2.AccessFileAppendData |
-	smb2.AccessGenericWrite | smb2.AccessGenericAll
+// path returns Path. A rename through any other handle of the server can change
+// it, on any connection, so nothing may read the field without openNames. It is
+// good for a message or an answer to the client. To act on the file, use the
+// descriptor or withPath.
+func (o *Open) path() string {
+	openNames.RLock()
+	defer openNames.RUnlock()
+	return o.Path
+}
+
+// viaLink reports whether CREATE reached the object through a symlink.
+func (o *Open) viaLink() bool {
+	openNames.RLock()
+	defer openNames.RUnlock()
+	return o.LinkPath != ""
+}
+
+// stat describes the object the handle reads and writes.
+func (o *Open) stat() (info os.FileInfo, err error) {
+	if o.File != nil {
+		return o.File.Stat()
+	}
+	if o.nameInfo != nil && !o.viaLink() {
+		// The answer is about the object that CREATE opened or there is none, so
+		// here it does no harm if a folder on the way has become a symlink.
+		mu := nameLock(o.nameInfo)
+		mu.RLock()
+		defer mu.RUnlock()
+		return o.checkName(unix.AT_FDCWD, o.path(), o.nameInfo)
+	}
+	err = o.withPath(func(_ vfs.Entry, now os.FileInfo) error {
+		info = now
+		return nil
+	})
+	return info, err
+}
+
+// birth returns when the object the handle reads and writes was created.
+func (o *Open) birth() (t time.Time, ok bool) {
+	switch {
+	case o.File != nil:
+		return birthTimeOf(o.File)
+	case o.nameInfo != nil && !o.viaLink() && !birthMovesBack:
+		return o.nameBirth, !o.nameBirth.IsZero()
+	}
+	_ = o.withPath(func(e vfs.Entry, _ os.FileInfo) error {
+		t, ok = birthTimeAt(e.Dir, e.Name)
+		return nil
+	})
+	return t, ok
+}
+
+// withRef runs fn on the object the handle reads and writes: by its descriptor,
+// or else like withPath.
+func (o *Open) withRef(fn func(fileRef) error) error {
+	if o.File != nil {
+		return fn(fileRef{file: o.File})
+	}
+	return o.withPath(func(e vfs.Entry, _ os.FileInfo) error { return withEntryRef(e, fn) })
+}
 
 // Session holds per-SMB-session state once auth completes.
 type Session struct {
@@ -153,6 +224,10 @@ type Session struct {
 	S2CCipherKey   []byte
 	C2SCipherKey   []byte
 	ApplicationKey []byte
+
+	// runAs is the system user whose rights decide what the session may do, or
+	// nil if that is the server's. It is set before Authenticated and never again.
+	runAs *identity.Identity
 
 	// Authenticated latches true once SESSION_SETUP completes successfully
 	// (type-3 NTLM verified, or an accepted guest). Until then the session
@@ -220,12 +295,26 @@ func (s *Session) SetGotEncrypted() { s.gotEncrypted.Store(true) }
 func (s *Session) GotEncrypted() bool { return s.gotEncrypted.Load() }
 
 func (s *Session) AddTree(share config.ShareConfig) *Tree {
+	label := filepath.Base(share.Path)
+	share = realShare(share)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.initTables()
-	t := &Tree{ID: s.nextTreeID.Add(1), Share: share}
+	t := &Tree{ID: s.nextTreeID.Add(1), Share: share, label: label, usage: sharedUsage.meter(share), runAs: s.runAs}
 	s.trees[t.ID] = t
 	return t
+}
+
+// realShare replaces the share's path by the one without symlinks, so that every
+// file has the same path in all shares that contain it; renames depend on that.
+// A path that does not exist now stays.
+func realShare(share config.ShareConfig) config.ShareConfig {
+	if share.Path != "" { // IPC$ has none
+		if path, err := filepath.EvalSymlinks(share.Path); err == nil {
+			share.Path = path
+		}
+	}
+	return share
 }
 
 func (s *Session) GetTree(id uint32) *Tree {
@@ -508,6 +597,10 @@ type SessionSetupHandler struct {
 	// behaviour.
 	Index *SessionIndex
 
+	// OwnProcess says that this process serves one connection and takes on the
+	// user's identity as a whole after the login; see RunWorker.
+	OwnProcess bool
+
 	// Host identifies this connection to the index: the session table whose
 	// SessionId must be invalidated, and the dispatcher that owns the resume
 	// keys, notify registrations and durable entries of anything released.
@@ -515,7 +608,12 @@ type SessionSetupHandler struct {
 }
 
 // hasGuestShare reports whether any configured share allows anonymous access.
+// None does while encryption is required, as a guest has no key to encrypt with.
+// config.Validate refuses such a configuration; this holds even without it.
 func (h *SessionSetupHandler) hasGuestShare() bool {
+	if h.RequireEncryption {
+		return false
+	}
 	for _, s := range h.Shares {
 		if s.GuestOK {
 			return true
@@ -657,7 +755,7 @@ func (h *SessionSetupHandler) handleType1(rw io.ReadWriter, hdr smb2.Header, typ
 		CreditCharge:   hdr.CreditCharge,
 		Status:         uint32(smb2.StatusMoreProcessingReq),
 		Command:        smb2.CommandSessionSetup,
-		CreditResponse: grantCredits(hdr.CreditCharge, hdr.CreditResponse),
+		CreditResponse: h.Conn.grantFor(hdr),
 		Flags:          smb2.FlagServerToRedir,
 		MessageID:      hdr.MessageID,
 		SessionID:      sess.ID,
@@ -687,6 +785,13 @@ func (h *SessionSetupHandler) handleType3(rw io.ReadWriter, hdr smb2.Header, typ
 	sess := h.Sessions.Get(hdr.SessionID)
 	if sess == nil {
 		return nil, fmt.Errorf("unknown session id %d", hdr.SessionID)
+	}
+	// A finished session keeps the identity and keys it was set up with. This
+	// message is not signed, so accepting it would let anyone on the network
+	// path turn a user's session into a guest one. A client that logs in again
+	// starts with a type-1 message, which gets a session of its own.
+	if sess.Authenticated {
+		return nil, h.failAuth(rw, hdr, fmt.Errorf("session %d is already authenticated", sess.ID))
 	}
 	auth, err := ntlm.DecodeAuthenticate(type3)
 	if err != nil {
@@ -775,6 +880,16 @@ func (h *SessionSetupHandler) handleType3(rw io.ReadWriter, hdr smb2.Header, typ
 			sess.SigningKey = append([]byte(nil), sessionKey...)
 		}
 	}
+	if !h.OwnProcess {
+		if isGuest {
+			sess.runAs, err = guestIdentity(h.Log)
+		} else {
+			sess.runAs, err = userIdentity(*user, h.Log)
+		}
+		if err != nil {
+			return nil, h.failAuth(rw, hdr, fmt.Errorf("user %q: system user: %w", user.Name, err))
+		}
+	}
 	sess.User = *user
 	sess.IsGuest = isGuest
 	// Authentication is complete: the dispatcher may now serve commands on
@@ -826,7 +941,7 @@ func (h *SessionSetupHandler) handleType3(rw io.ReadWriter, hdr smb2.Header, typ
 		CreditCharge:   hdr.CreditCharge,
 		Status:         uint32(smb2.StatusSuccess),
 		Command:        smb2.CommandSessionSetup,
-		CreditResponse: grantCredits(hdr.CreditCharge, hdr.CreditResponse),
+		CreditResponse: h.Conn.grantFor(hdr),
 		Flags:          hdrFlags,
 		MessageID:      hdr.MessageID,
 		SessionID:      sess.ID,
@@ -902,7 +1017,7 @@ func (h *SessionSetupHandler) failAuth(rw io.ReadWriter, hdr smb2.Header, cause 
 		CreditCharge:   hdr.CreditCharge,
 		Status:         uint32(smb2.StatusLogonFailure),
 		Command:        smb2.CommandSessionSetup,
-		CreditResponse: grantCredits(hdr.CreditCharge, hdr.CreditResponse),
+		CreditResponse: h.Conn.grantFor(hdr),
 		Flags:          smb2.FlagServerToRedir,
 		MessageID:      hdr.MessageID,
 		SessionID:      hdr.SessionID,

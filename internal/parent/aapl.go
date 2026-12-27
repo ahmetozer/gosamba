@@ -347,8 +347,18 @@ func shareCaseProbe(tree *Tree) *caseProbe {
 	// The lock is released before the probe runs so a slow filesystem cannot
 	// block lookups for other shares; once.Do still guarantees exactly one
 	// probe per root, and every concurrent caller waits for that one.
+	//
+	// The answer is for all users, so it must not depend on what the first one may
+	// do in the root of the share. A new goroutine runs as the server.
 	p.once.Do(func() {
-		sensitive, err := probeCaseSensitivityFn(root, tree.Share.ReadOnly)
+		sensitive, err := false, errors.New("the probe did not finish")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer contain(nil, "the case-sensitivity probe", nil)
+			sensitive, err = probeCaseSensitivityFn(root, tree.Share.ReadOnly)
+		}()
+		<-done
 		if err != nil {
 			slog.Default().Warn("case-sensitivity probe failed; reporting case-insensitive",
 				"share", tree.Share.Name, "path", root, "read_only", tree.Share.ReadOnly, "err", err)

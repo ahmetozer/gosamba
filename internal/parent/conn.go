@@ -3,6 +3,7 @@ package parent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -64,7 +65,8 @@ type ConnOptions struct {
 	// shared across every ServeConn so durable opens survive a dropped TCP
 	// connection. If nil, durable handles are not granted.
 	Durable *DurableTable
-	// DurableTimeout caps how long a reclaimed handle stays alive.
+	// DurableTimeout is how long a durable handle stays reclaimable if the
+	// client does not ask for a time; see grantDurableTimeout.
 	DurableTimeout time.Duration
 
 	// Sessions is the server-scoped session index, created once alongside
@@ -77,6 +79,10 @@ type ConnOptions struct {
 	// is the right degradation for the re-exec worker, where one process serves
 	// exactly one connection and there is no wider scope to have.
 	Sessions *SessionIndex
+
+	// LoginTimeout is how long a connection may take to log in; zero means
+	// loginTimeout.
+	LoginTimeout time.Duration
 
 	// OnAuthenticated, if non-nil, is invoked exactly once per session-setup
 	// that resolves a user (the first time the connection authenticates). The
@@ -197,7 +203,7 @@ func frameNeedsSerialExecution(frame []byte) bool {
 // and a handle awaiting reclaim is still an open for the purposes of the
 // sharing-access check (MS-SMB2 §3.3.5.9), so it keeps its deny mode until the
 // durable entry expires. Detach starts that countdown — until now the entry was
-// attached to this (live) connection and could not expire, so the sweeper could
+// attached to this (live) connection and could not expire, so its timer could
 // never close an fd still in use.
 //
 // This is the connection-teardown arm of handle disposal; the others are
@@ -230,38 +236,30 @@ func releaseConnOpens(sessions *SessionTable, durable *DurableTable) {
 		// may be releasing a sibling handle. Hold the handle for its release
 		// for the same reason releaseOpens does.
 		//
-		// The descriptor test is INSIDE the hold on purpose. o.File is written
-		// by a release, under this lock; testing it before taking the lock is
-		// the anti-pattern lockOpenForMessage had to be fixed for. It is not
-		// worth a subtle argument about why this particular one would be safe.
-		unlock := lockOpenForRelease(o)
-		if o.File == nil {
-			// No descriptor means no share-mode reservation either: only real
-			// file opens are ever registered (directories, named streams and
-			// IPC$ pipes are exempt), so there is nothing to release here.
-			unlock()
-			continue
-		}
-		if o.IsDurable && durable != nil &&
-			durable.Has(o.DurableClientGuid, o.DurableCreateGuid) {
-			durable.Detach(o.DurableClientGuid, o.DurableCreateGuid)
-			unlock()
-			continue
-		}
-		// This handle is gone for good.
-		sharedShareModes.release(o)
-		// Release any byte-range locks this open held before the fd
-		// closes: releaseAll's keyFor does an Fstat on the fd, which
-		// fails (and silently no-ops) once the file is closed.
-		sharedLockManager.releaseAll(o)
-		o.File.Close()
-		unlock()
+		// A directory can be durable too, so the table decides first and only
+		// then the descriptor, inside releaseOpen. That one also deletes what the
+		// client marked for deletion.
+		releaseConnOpen(o, durable)
+	}
+}
+
+// releaseConnOpen disposes of one handle, so that a panic leaves the others to
+// be released.
+func releaseConnOpen(o *Open, durable *DurableTable) {
+	defer contain(nil, "the release of a handle", nil)
+	defer lockOpenForRelease(o)()
+	if o.IsDurable && durable != nil &&
+		durable.Has(o.DurableClientGuid, o.DurableCreateGuid) {
+		durable.Detach(o.DurableClientGuid, o.DurableCreateGuid)
+	} else {
+		releaseOpen(o)
 	}
 }
 
 // ServeConn drives one TCP connection through SMB2 NEGOTIATE → SESSION_SETUP.
 // Anything beyond SESSION_SETUP returns STATUS_INVALID_PARAMETER (Plan 4).
 func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint32, opts ConnOptions) {
+	defer contain(log, "a connection", nil)
 	defer c.Close()
 	log = log.With("remote", c.RemoteAddr().String())
 	log.Info("connection opened")
@@ -285,10 +283,23 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 		}
 	}()
 
+	// End the connection if it has not logged in in time. A timer rather than
+	// a read deadline: it also covers a peer that keeps sending, or that does
+	// not take the server's responses.
+	timeout := opts.LoginTimeout
+	if timeout <= 0 {
+		timeout = loginTimeout
+	}
+	loginTimer := time.AfterFunc(timeout, func() {
+		log.Warn("closing connection: no login in time", "timeout", timeout)
+		_ = c.Close()
+	})
+	defer loginTimer.Stop()
+
 	// Wrap the connection in a bufio.Reader so we coalesce the small
 	// NBSS-header read with whatever else is on the wire — one syscall
-	// instead of two per frame.
-	br := bufio.NewReaderSize(c, 64*1024)
+	// instead of two per frame. It becomes a larger one after the login.
+	br := bufio.NewReaderSize(c, loginReadBuffer)
 	rw := &bufRW{r: br, w: c, c: c}
 
 	conn, err := Negotiate(rw, NegotiatorOptions{
@@ -358,12 +369,6 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 	// reconnect and reclaim them; ordinary (non-durable) opens must be closed
 	// to release kernel fds.
 	defer func() {
-		// Leave the server-scoped index first. From here on this connection can
-		// serve nothing, so an entry still pointing at it could only send a
-		// reconnect's teardown into a connection that is already disposing of
-		// the same handles. Both paths are safe against each other (the session
-		// map decides who releases what), but the narrower window is free.
-		index.unregisterHost(host)
 		// Wait for every frame still executing. Disposing of handles below
 		// closes descriptors those frames are reading and writing through.
 		pool.drain()
@@ -381,6 +386,13 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 		// even the durable opens deliberately left alive just below.
 		conn.resumeKeys.clear()
 		releaseConnOpens(sessions, opts.Durable)
+		// Leave the server-scoped index last. A client can be back before the
+		// frames above have finished, and it may only reclaim its durable
+		// handles once they are detached. While the sessions are still in the
+		// index its SESSION_SETUP finds the old one and waits for its handles.
+		// Both paths are safe against each other: the session map decides who
+		// releases what.
+		index.unregisterHost(host)
 	}()
 	ssHandler := &SessionSetupHandler{
 		Conn:              conn,
@@ -391,6 +403,7 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 		RequireEncryption: opts.RequireEncryption,
 		Index:             index,
 		Host:              host,
+		OwnProcess:        opts.OnAuthenticated != nil,
 	}
 	dispatcher = &Dispatcher{
 		Conn:              conn,
@@ -411,6 +424,12 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 	// teardown was ordered by a different connection's SESSION_SETUP.
 	host.disp = dispatcher
 
+	// loggedIn lifts the limits that apply until the login. Only the read
+	// goroutine touches it: SESSION_SETUP always runs there, with nothing else
+	// in flight (see frameNeedsSerialExecution).
+	loggedIn := false
+	loginBytes := 0
+
 	// serveFrame executes one inbound frame's chain and sends its responses.
 	// It reports false when the connection must be dropped.
 	//
@@ -418,8 +437,12 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 	// handle" FileID, the previous member's status and the encryption decision
 	// are all per-frame, and two frames running side by side on the pool would
 	// otherwise overwrite each other's.
-	serveFrame := func(frame []byte, encrypted bool) bool {
-		fd := dispatcher.forFrame(encrypted)
+	//
+	// sealedBy is the SessionId from the transform header of an encrypted
+	// frame, and zero (never a valid SessionId) for a plaintext one.
+	serveFrame := func(frame []byte, sealedBy uint64) (keep bool) {
+		defer contain(log, "a request", nil) // keep is false then
+		fd := dispatcher.forFrame(sealedBy != 0)
 		// The chain's responses go back as one compounded frame however the
 		// chain ends: a chain that aborts the connection still owes the client
 		// the error that aborted it.
@@ -437,6 +460,15 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 			hdr, err := smb2.DecodeHeader(frame[off : off+smb2.HeaderSize])
 			if err != nil {
 				log.Warn("bad header", "err", err, "off", off)
+				return false
+			}
+			// Decryption proved only that the sender holds the keys of the
+			// session in the transform header, and Dispatch skips the signature
+			// check because of it. So every member of the chain has to belong
+			// to that same session (MS-SMB2 §3.3.5.2.1.1).
+			if sealedBy != 0 && hdr.SessionID != sealedBy {
+				log.Warn("encrypted message names another session",
+					"session_id", hdr.SessionID, "transform_session_id", sealedBy)
 				return false
 			}
 			end := len(frame)
@@ -474,6 +506,12 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 						return false
 					}
 				}
+				if sess != nil && !loggedIn {
+					if !loginTimer.Stop() || !admittedFrom(ctx).login() {
+						return false // the socket is already being closed
+					}
+					loggedIn = true
+				}
 			default:
 				if !fd.Dispatch(cio, hdr, body, msgBytes) {
 					return false
@@ -498,7 +536,20 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 		if aborted.Load() {
 			return
 		}
-		frame, err := transport.ReadFrame(br, maxFrame)
+		var frame []byte
+		var err error
+		if loggedIn {
+			if br.Size() < connReadBuffer {
+				br = growReadBuffer(br, c)
+			}
+			frame, err = transport.ReadFrame(br, maxFrame)
+		} else {
+			frame, err = transport.ReadFrameGrowing(br, min(maxFrame, maxLoginFrame))
+			if loginBytes += len(frame); err == nil && loginBytes > maxLoginBytes {
+				log.Warn("closing connection: too much data before the login", "bytes", loginBytes)
+				return
+			}
+		}
 		if err != nil {
 			switch {
 			case aborted.Load():
@@ -515,7 +566,7 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 		// stays on the read goroutine so that the frame the pool receives is
 		// always plaintext, which is what lets the check below see whether it
 		// is one of the frames that may not run concurrently.
-		var encryptResp bool
+		var sealedBy uint64
 		if smb3.IsTransform(frame) {
 			if conn.Selection.Cipher == 0 {
 				log.Warn("transform header received but no cipher negotiated")
@@ -537,14 +588,22 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 				return
 			}
 			frame = plain
-			encryptResp = true
+			sealedBy = sessID
 			sess.SetGotEncrypted()
+		}
+
+		// Here, not on a worker: only this goroutine sees the frames in the
+		// order in which the client sent them.
+		if bad, err := conn.takeMessageIDs(frame); err != nil {
+			log.Warn("closing connection: "+err.Error(), "cmd", bad.Command, "msg_id", bad.MessageID,
+				"credit_charge", bad.CreditCharge, "session_id", bad.SessionID)
+			return
 		}
 
 		if frameNeedsSerialExecution(frame) {
 			// Run it here, with nothing else in flight.
 			pool.drain()
-			if !serveFrame(frame, encryptResp) {
+			if !serveFrame(frame, sealedBy) {
 				return
 			}
 			continue
@@ -552,11 +611,25 @@ func ServeConn(ctx context.Context, c net.Conn, log *slog.Logger, maxFrame uint3
 
 		// ReadFrame hands out a fresh buffer every time, so the worker owns
 		// this frame outright and the next read cannot disturb it.
-		f, enc := frame, encryptResp
+		f, sealed := frame, sealedBy
 		pool.submit(func() {
-			if !serveFrame(f, enc) {
-				abort()
-			}
+			keep := false
+			defer func() {
+				if !keep {
+					abort()
+				}
+			}()
+			keep = serveFrame(f, sealed)
 		})
 	}
+}
+
+// growReadBuffer replaces the small read buffer of a connection that has just
+// logged in, keeping what it already holds.
+func growReadBuffer(br *bufio.Reader, c net.Conn) *bufio.Reader {
+	held, _ := br.Peek(br.Buffered())
+	if len(held) == 0 {
+		return bufio.NewReaderSize(c, connReadBuffer)
+	}
+	return bufio.NewReaderSize(io.MultiReader(bytes.NewReader(held), c), connReadBuffer)
 }

@@ -132,3 +132,44 @@ func TestReadFrame_HeadroomUnchangedFraming(t *testing.T) {
 		t.Errorf("%d bytes left unconsumed", buf.Len())
 	}
 }
+
+// announced is a peer that announces a frame and sends only part of it. It
+// records how much room it was offered.
+type announced struct {
+	sent    []byte
+	largest int
+}
+
+func (a *announced) Read(p []byte) (int, error) {
+	a.largest = max(a.largest, len(p))
+	if len(a.sent) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, a.sent)
+	a.sent = a.sent[n:]
+	return n, nil
+}
+
+func TestReadFrameGrowing(t *testing.T) {
+	for _, size := range []int{0, 1, 1023, 1024, 1025, 5000, 66 << 10} {
+		want := bytes.Repeat([]byte("abc"), size/3+1)[:size]
+		var wire bytes.Buffer
+		if err := WriteFrame(&wire, want); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadFrameGrowing(&wire, 66<<10)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%d bytes: got %d, err %v", size, len(got), err)
+		}
+	}
+	if _, err := ReadFrameGrowing(bytes.NewReader([]byte{0, 1, 0, 0}), 65535); !errors.Is(err, ErrFrameTooLarge) {
+		t.Errorf("too large a frame: %v", err)
+	}
+	a := &announced{sent: append([]byte{0, 0xFF, 0xFF, 0xFF}, make([]byte, 100)...)}
+	if _, err := ReadFrameGrowing(a, MaxFrameSize); err == nil {
+		t.Error("an incomplete frame was accepted")
+	}
+	if a.largest > 4096 {
+		t.Errorf("a buffer of %d bytes was allocated for 100 that arrived", a.largest)
+	}
+}

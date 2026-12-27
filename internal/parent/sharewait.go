@@ -1,6 +1,10 @@
 package parent
 
-import "time"
+import (
+	"time"
+
+	"github.com/ahmetozer/gosamba/internal/smb2"
+)
 
 // Waiting out a transient sharing conflict.
 //
@@ -72,23 +76,30 @@ func (d *Dispatcher) endSharingWait() {
 	}
 }
 
-// waitForShareMode runs try until it succeeds, the deadline passes, or this
-// connection has no parking slot left.
+// acquireShareMode reserves open's deny mode, waiting out a transient conflict
+// until the deadline passes, the client cancels the CREATE, or this connection
+// has no parking slot left. It returns the status that answers the CREATE.
 //
-// try must be atomic in the table: it either takes the reservation or hands
+// The test is atomic in the table: it either takes the reservation or hands
 // back a registration for the next release on that key. Nothing here touches
 // the filesystem — the caller keeps whatever descriptor it already opened, and
 // a retry is a map lookup plus one Fstat per surviving entry (entryLive).
-func (d *Dispatcher) waitForShareMode(try func() (bool, *shareWaiter)) bool {
-	ok, w := try()
+func (d *Dispatcher) acquireShareMode(key fileKey, open *Open, desired, share uint32, msgID uint64) smb2.Status {
+	ok, w := sharedShareModes.acquireOrWait(key, open, desired, share)
 	if ok {
-		return true
+		return smb2.StatusSuccess
 	}
 	if !d.beginSharingWait() {
 		sharedShareModes.unwait(w)
-		return false
+		return smb2.StatusSharingViolation
 	}
 	defer d.endSharingWait()
+
+	// The client gets no interim response for so short a wait, so its CANCEL
+	// names the MessageId. The end of the connection comes through here too.
+	reg := &notifyReg{open: open, cancel: make(chan struct{})}
+	d.registerNotify(msgID, reg)
+	defer d.unregisterNotify(msgID)
 
 	// One timer for the whole wait, not one per retry, so the total stays
 	// bounded however many times the file changes hands underneath us.
@@ -101,27 +112,26 @@ func (d *Dispatcher) waitForShareMode(try func() (bool, *shareWaiter)) bool {
 		// milliseconds could keep winning the random pick on w.ch and
 		// extend the wait past the ceiling by a geometric number of cycles.
 		select {
+		case <-reg.cancel:
+			sharedShareModes.unwait(w)
+			return smb2.StatusCancelled
 		case <-deadline.C:
 			sharedShareModes.unwait(w)
-			return false
+			return smb2.StatusSharingViolation
 		default:
 		}
 		select {
 		case <-w.ch:
 			// Woken: the registration is already gone from the table.
+		case <-reg.cancel:
+			sharedShareModes.unwait(w)
+			return smb2.StatusCancelled
 		case <-deadline.C:
 			sharedShareModes.unwait(w)
-			return false
+			return smb2.StatusSharingViolation
 		}
-		if ok, w = try(); ok {
-			return true
+		if ok, w = sharedShareModes.acquireOrWait(key, open, desired, share); ok {
+			return smb2.StatusSuccess
 		}
 	}
-}
-
-// acquireShareMode reserves open's deny mode, waiting out a transient conflict.
-func (d *Dispatcher) acquireShareMode(key fileKey, open *Open, desired, share uint32) bool {
-	return d.waitForShareMode(func() (bool, *shareWaiter) {
-		return sharedShareModes.acquireOrWait(key, open, desired, share)
-	})
 }

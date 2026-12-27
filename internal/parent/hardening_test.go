@@ -151,14 +151,14 @@ func TestHardening_UnauthenticatedDispatchDenied(t *testing.T) {
 
 // TestHardening_StreamOffsetNoPanic sends a WRITE and a READ to an in-memory
 // stream handle with an offset above 2^63. Before the fix int(req.Offset) went
-// negative and panicked the streamBuf slice.
+// negative and panicked the slice.
 func TestHardening_StreamOffsetNoPanic(t *testing.T) {
 	d, sess, tree := newTestDispatcher(t, t.TempDir())
 	if err := os.WriteFile(filepath.Join(tree.Share.Path, "doc.txt"), []byte("body"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	rw := discardRW{}
-	d.handleCreateNamedStream(rw, smb2.Header{Command: smb2.CommandCreate}, sess, tree, smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}, "doc.txt", "s")
+	d.handleCreateNamedStream(rw, smb2.Header{Command: smb2.CommandCreate}, sess, tree, smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}, "doc.txt", "s")
 	open := sess.GetOpen(d.LastCreatedFileID)
 	if open == nil || !open.IsStream {
 		t.Fatalf("stream open not registered")
@@ -281,7 +281,7 @@ func TestHardening_LockConflictBlocksIO(t *testing.T) {
 	}
 }
 
-// TestHardening_DurableAttachedNeverExpires proves the sweeper cannot close the
+// TestHardening_DurableAttachedNeverExpires proves expiry cannot close the
 // fd of a durable handle whose connection is still alive. Before the fix the
 // deadline started at CREATE, so a handle held open past the timeout had its
 // descriptor closed underneath the client.
@@ -289,7 +289,7 @@ func TestHardening_DurableAttachedNeverExpires(t *testing.T) {
 	tbl := NewDurableTable()
 	var cg, crg [16]byte
 	crg[0] = 0x01
-	tbl.Register(cg, crg, &Open{Path: "/in-use"}, time.Millisecond, "share", "alice")
+	tbl.Register(cg, crg, &Open{Path: "/in-use"}, time.Minute, "share", "alice")
 
 	if n := tbl.Expire(time.Now().Add(time.Hour)); n != 0 {
 		t.Errorf("Expire evicted %d attached entries, want 0 (connection still live)", n)
@@ -510,7 +510,7 @@ func TestHardening_StreamTruncatingDispositionClearsBuffer(t *testing.T) {
 	hdr := smb2.Header{Command: smb2.CommandCreate}
 
 	// Seed a long stream via a non-truncating open.
-	openIf := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf}
+	openIf := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOpenIf, DesiredAccess: smb2.AccessGenericAll}
 	d.handleCreateNamedStream(rw, hdr, sess, tree, openIf, "doc.txt", "s")
 	o1 := sess.GetOpen(d.LastCreatedFileID)
 	if o1 == nil {
@@ -520,15 +520,15 @@ func TestHardening_StreamTruncatingDispositionClearsBuffer(t *testing.T) {
 	d.handleWrite(rw, smb2.Header{Command: smb2.CommandWrite}, buildWriteBody(o1.FileID, 0, long), sess)
 	d.handleClose(rw, smb2.Header{Command: smb2.CommandClose}, buildCloseBody(o1.FileID), sess)
 
-	// Reopen with OVERWRITE_IF: the buffer must start empty, not preloaded.
-	over := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOverwriteIf}
+	// Reopen with OVERWRITE_IF: the stream must start empty.
+	over := smb2.CreateRequest{CreateDisposition: smb2.CreateDispositionOverwriteIf, DesiredAccess: smb2.AccessGenericAll}
 	d.handleCreateNamedStream(rw, hdr, sess, tree, over, "doc.txt", "s")
 	o2 := sess.GetOpen(d.LastCreatedFileID)
 	if o2 == nil {
 		t.Fatal("second stream open not registered")
 	}
-	if len(o2.streamBuf) != 0 {
-		t.Fatalf("truncating open preloaded %d bytes, want an empty buffer", len(o2.streamBuf))
+	if n, err := o2.streamSize(); n != 0 || err != nil {
+		t.Fatalf("stream has %d bytes after a truncating open (%v), want none", n, err)
 	}
 
 	// A short write must not leave the old tail behind.
@@ -541,7 +541,7 @@ func TestHardening_StreamTruncatingDispositionClearsBuffer(t *testing.T) {
 	if o3 == nil {
 		t.Fatal("third stream open not registered")
 	}
-	if string(o3.streamBuf) != string(short) {
-		t.Errorf("stream after truncating overwrite = %q, want %q (stale tail survived)", o3.streamBuf, short)
+	if got := readAll(t, d, sess, o3.FileID, 100); string(got) != string(short) {
+		t.Errorf("stream after truncating overwrite = %q, want %q (stale tail survived)", got, short)
 	}
 }
