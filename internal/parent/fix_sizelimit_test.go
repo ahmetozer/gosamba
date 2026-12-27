@@ -126,6 +126,12 @@ func TestSizeLimit_RefusesGrowthOnly(t *testing.T) {
 		t.Errorf("write after shrinking = %#x", uint32(st))
 	}
 	c.deleteThrough(t, sess, big)
+	// The size on disk of a file with a hole can still change after its last handle
+	// is gone: APFS was seen to fill this one. Nobody tells the server, so only the
+	// next scan counts that. Without the hole there is nothing left to change.
+	if st := c.tryWrite(t, sess, other, 0, testMiB); st != smb2.StatusSuccess {
+		t.Errorf("filling the hole = %#x", uint32(st))
+	}
 	c.mustClose(t, sess, other)
 	if got, want := tree.usage.used(), onDisk(t, f.dir); got != want {
 		t.Errorf("counted %d, on disk are %d", got, want)
