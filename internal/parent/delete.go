@@ -225,6 +225,9 @@ func (o *Open) lockName() (e vfs.Entry, info os.FileInfo, unlock func(), err err
 	return e, info, func() { e.Close(); mu.Unlock() }, err
 }
 
+// birthTimeAt is indirected so that a test can imitate the birth times of macOS.
+var birthTimeAt = readBirthTime
+
 // checkName fails with fs.ErrNotExist unless name in the folder dir leads to want,
 // which is o.nameInfo or comes from o's descriptor.
 func (o *Open) checkName(dir int, name string, want os.FileInfo) (os.FileInfo, error) {
@@ -236,7 +239,10 @@ func (o *Open) checkName(dir int, name string, want os.FileInfo) (os.FileInfo, e
 		return nil, fs.ErrNotExist
 	}
 	if want == o.nameInfo {
-		if birth, _ := birthTimeAt(dir, name); !birth.Equal(o.nameBirth) {
+		// Where the birth time can move back, an earlier one is the same object with
+		// a new modification time. Whatever took its place was created later.
+		birth, _ := birthTimeAt(dir, name)
+		if birth.After(o.nameBirth) || !birthMovesBack && birth.Before(o.nameBirth) {
 			return nil, fs.ErrNotExist
 		}
 	}

@@ -72,8 +72,8 @@ type Open struct {
 	// it, for a handle whose descriptor cannot tell: a directory, a stream or a
 	// file reached through a symlink. nameInfo is nil for every other handle.
 	// A filesystem may give a new object the inode number of one just deleted, so
-	// the birth time is compared too; it is zero where there is none. See
-	// lockName.
+	// the birth time is compared too; it is zero where there is none. On macOS it
+	// can have moved back since. See lockName and checkName.
 	nameInfo  os.FileInfo
 	nameBirth time.Time
 
@@ -196,7 +196,7 @@ func (o *Open) birth() (t time.Time, ok bool) {
 	switch {
 	case o.File != nil:
 		return birthTimeOf(o.File)
-	case o.nameInfo != nil && !o.viaLink():
+	case o.nameInfo != nil && !o.viaLink() && !birthMovesBack:
 		return o.nameBirth, !o.nameBirth.IsZero()
 	}
 	_ = o.withPath(func(e vfs.Entry, _ os.FileInfo) error {
