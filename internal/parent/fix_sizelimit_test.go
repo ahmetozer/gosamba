@@ -299,9 +299,13 @@ func TestSizeLimit_ChangesDuringAScan(t *testing.T) {
 	m.mu.Lock()
 	m.scan = s
 	m.mu.Unlock()
-	write := func(name string) {
+	write := func(name string) { // appends, because APFS fills small holes at the end
 		o := c.createWith(t, sess, tree, name, smb2.CreateDispositionOpenIf, 0)
-		if st := c.tryWrite(t, sess, o, 40<<10, 80<<10); st != smb2.StatusSuccess {
+		info, err := o.File.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := c.tryWrite(t, sess, o, int(info.Size()), 80<<10); st != smb2.StatusSuccess {
 			t.Fatalf("write = %#x", uint32(st))
 		}
 		c.mustClose(t, sess, o)
